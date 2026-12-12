@@ -1,0 +1,45 @@
+services:
+  horizondb-local:
+    image: postgis/postgis:17-3.5
+    container_name: gis-horizondb-local
+    environment:
+      POSTGRES_USER: gis_admin
+      POSTGRES_PASSWORD: gis_dev_password
+      POSTGRES_DB: real_estate_gis
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gis_admin -d real_estate_gis"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  gis-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: gis-api
+    environment:
+      PORT: "8000"
+      DEFAULT_ISOLATION_MODE: "DEPLOYMENT_STAMP"
+      DATABASE_URL: "postgresql://gis_admin:gis_dev_password@horizondb-local:5432/real_estate_gis"
+    ports:
+      - "8000:8000"
+    depends_on:
+      horizondb-local:
+        condition: service_healthy
+
+  gis-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    container_name: gis-web
+    environment:
+      PORT: "8080"
+      GIS_API_URL: "http://gis-api:8000"
+    ports:
+      - "8080:8080"
+    depends_on:
+      - gis-api

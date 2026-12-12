@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tier 1: SaaS Control Plane — マルチテナント分離 &amp; ガバナンス管理</title>
+  <style>
+    :root { --bg:#f6f4ee; --surface:#fff; --ink:#172026; --muted:#55626b; --border:#d5cfc2; --primary:#0f4c5c; --teal:#0b6e4f; --amber:#b45309; --danger:#9f1239; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Hiragino Sans","Yu Gothic",sans-serif; background:var(--bg); color:var(--ink); line-height:1.55; }
+    header { background:#0f4c5c; color:#fff; padding:18px 28px; display:flex; justify-content:space-between; align-items:center; border-bottom:3px solid #eab308; }
+    header a { color:#fff; text-decoration:none; font-size:0.85rem; margin-left:14px; }
+    .container { max-width:1320px; margin:0 auto; padding:22px 28px; }
+    .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:18px; }
+    .card h2 { margin:0 0 10px; font-size:1.06rem; color:var(--primary); }
+    .row { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:12px; }
+    label { display:block; font-size:0.78rem; font-weight:700; color:var(--muted); margin-bottom:4px; }
+    input, select { width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:6px; font-size:0.86rem; }
+    button { background:var(--primary); color:#fff; border:none; padding:9px 15px; border-radius:6px; font-weight:700; cursor:pointer; }
+    button.danger { background:var(--danger); }
+    table { width:100%; border-collapse:collapse; font-size:0.83rem; }
+    th, td { padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; }
+    th { background:#f0ece1; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:700; background:#e2f3ec; color:var(--teal); }
+    .pill.rls { background:#fef3c7; color:var(--amber); }
+    .mono { font-family:monospace; font-size:0.78rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>Tier 1: SaaS Control Plane</strong> — テナント分離方式選択（Deployment Stamps 既定 / Shared RLS 選択可）・PII Crypto-Shredding・Fabric OneLake
+    </div>
+    <nav>
+      <a href="/">ポータル</a>
+      <a href="/valuation-workbench/">Tier 2: 不動産評価</a>
+      <a href="/catchment-workbench/">Tier 3: 商圏分析</a>
+      <a href="/docs/real-estate-gis-demo-app.html">統合WebUI</a>
+    </nav>
+  </header>
+  <main class="container">
+    <div class="card">
+      <h2>新規テナント・プロビジョニング（デフォルト分離方式: DEPLOYMENT_STAMP）</h2>
+      <div class="row">
+        <div>
+          <label for="tenant-id">テナントID</label>
+          <input id="tenant-id" value="tenant-sumitomo-stamp" />
+        </div>
+        <div>
+          <label for="display-name">表示名</label>
+          <input id="display-name" value="住友都市開発リアルティ" />
+        </div>
+        <div>
+          <label for="isolation-mode">テナント分離方式（DEPLOYMENT_STAMP 既定 / SHARED_RLS 選択可）</label>
+          <select id="isolation-mode">
+            <option value="DEPLOYMENT_STAMP" selected>DEPLOYMENT_STAMP（既定：専用HorizonDB + 専用Key Vault CMK）</option>
+            <option value="SHARED_RLS">SHARED_RLS（選択可：共有HorizonDB + FORCE ROW LEVEL SECURITY）</option>
+          </select>
+        </div>
+      </div>
+      <button onclick="provisionTenant()">テナント作成 (POST /cp/v1/tenants)</button>
+      <span id="cp-msg" class="mono" style="margin-left:10px;"></span>
+    </div>
+
+    <div class="card">
+      <h2>テナント一覧 &amp; Microsoft Fabric OneLake ミラーリング状態</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Tenant ID</th>
+            <th>テナント名</th>
+            <th>分離方式</th>
+            <th>HorizonDB エンドポイント</th>
+            <th>Key Vault URI</th>
+            <th>Fabric OneLake</th>
+          </tr>
+        </thead>
+        <tbody id="tenant-tbody"></tbody>
+      </table>
+    </div>
+  </main>
+  <script>
+    async function loadTenants() {
+      try {
+        const res = await fetch("/cp/v1/tenants");
+        const data = await res.json();
+        renderTenants(data.tenants || []);
+      } catch (_) {
+        renderTenants([
+          {
+            tenant_id: "tenant-mitsui-stamp",
+            display_name: "霞が関リアルティ鑑定（Deployment Stamp既定）",
+            isolation_mode: "DEPLOYMENT_STAMP",
+            stamp_endpoints: {
+              horizondb_host: "hdb-stamp-mitsui.japaneast.horizondb.azure.com",
+              key_vault_uri: "https://kv-stamp-mitsui.vault.azure.net/",
+              fabric_onelake_workspace: "ws-fabric-mitsui-stamp"
+            }
+          },
+          {
+            tenant_id: "tenant-urban-rls",
+            display_name: "アーバン開発リテール（共有クラスタ＋RLS選択）",
+            isolation_mode: "SHARED_RLS",
+            stamp_endpoints: {
+              horizondb_host: "hdb-shared-pool.japaneast.horizondb.azure.com",
+              key_vault_uri: "https://kv-shared-pool.vault.azure.net/",
+              fabric_onelake_workspace: "ws-fabric-shared-rls"
+            }
+          }
+        ]);
+      }
+    }
+
+    function renderTenants(tenants) {
+      document.getElementById("tenant-tbody").innerHTML = tenants
+        .map(
+          (t) => `
+          <tr>
+            <td class="mono"><strong>${t.tenant_id}</strong></td>
+            <td>${t.display_name}</td>
+            <td><span class="pill ${t.isolation_mode === "SHARED_RLS" ? "rls" : ""}">${t.isolation_mode}</span></td>
+            <td class="mono">${t.stamp_endpoints?.horizondb_host || "-"}</td>
+            <td class="mono">${t.stamp_endpoints?.key_vault_uri || "-"}</td>
+            <td class="mono">${t.stamp_endpoints?.fabric_onelake_workspace || "Active"}</td>
+          </tr>
+        `
+        )
+        .join("");
+    }
+
+    async function provisionTenant() {
+      const payload = {
+        tenant_id: document.getElementById("tenant-id").value.trim(),
+        display_name: document.getElementById("display-name").value.trim(),
+        isolation_mode: document.getElementById("isolation-mode").value
+      };
+      const res = await fetch("/cp/v1/tenants", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const created = await res.json();
+      document.getElementById("cp-msg").textContent = `Provisioned: ${created.tenant_id} (${created.isolation_mode})`;
+      await loadTenants();
+    }
+
+    loadTenants();
+  </script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+name: HorizonDB Real Estate GIS CI & 3-Way Differential Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  formal-lean4:
+    name: "Track 1: Lean 4 Proofs & GIS Oracle Build"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean 4 (elan)
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+      - name: Build Lean 4 specification and verify zero sorry
+        working-directory: formal
+        run: |
+          lake build
+          ! grep -rnw "sorry" GisSpec/
+
+  python-and-web-e2e:
+    name: "Track 3 & 4: Python Engine, BFF & 3-Tier Web UI E2E"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Web BFF & 3-Tier Portal E2E Suite
+        run: node web/e2e/run_e2e_tests.mjs
+      - name: Validate Infrastructure & Migration Scripts
+        run: |
+          python3 infra/validate_infra.py
+          python3 migration/oracle/extract_sdo_to_postgis.py --self-test
+          python3 migration/oracle/ai_spatial_diff_clustering.py --self-test
+
+  diff-and-security:
+    name: "Track 6: 3-Way Differential (1,000 Seeds), Penetration & Load Tests"
+    needs: [formal-lean4, python-and-web-e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean 4 (elan)
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+      - name: Build gis-oracle
+        working-directory: formal
+        run: lake build
+      - name: Run 3-Way Differential Testing (Lean 4 vs Python vs SQL Model)
+        run: python3 tests/diff-harness/run_diff_10k.py --seeds 1000
+      - name: Run Security Penetration & Isolation Suite
+        run: python3 tests/penetration/run_penetration_suite.py
+      - name: Run Concurrency & Tile Stress Suite
+        run: python3 tests/load/run_concurrency_stress.py

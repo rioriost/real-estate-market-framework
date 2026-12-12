@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+node_modules/
+formal/.lake/
+formal/build/
+.azure/
+*.log

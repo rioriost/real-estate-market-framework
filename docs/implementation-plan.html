@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>不動産評価・商圏分析GIS｜Contract-First 並列実装計画書</title><style>*{box-sizing:border-box}body{margin:0;background:#f7f6f0;color:#23322f;font:15px/1.8 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Yu Gothic",Meiryo,sans-serif}.shell{width:min(1180px,100%);padding:0 clamp(18px,4vw,56px);margin:auto}header{background:#e7ede1;border-bottom:1px solid #b7c8bb;padding:32px 0}h1{margin:8px 0 12px;font-size:clamp(26px,3.6vw,42px);color:#173b33}h2{margin:28px 0 10px;font-size:24px;color:#213f35;border-bottom:1px solid #c6d0c5;padding-bottom:6px}h3{margin:18px 0 8px;font-size:18px;color:#294b40}p{margin:8px 0}.eyebrow,code,pre{font-family:ui-monospace,"SFMono-Regular",Menlo,monospace}.eyebrow{font-size:12px;font-weight:700;color:#496652;letter-spacing:.06em}.scroll{overflow-x:auto;background:#fffefa;border:1px solid #cad4c9;border-radius:5px;margin:12px 0}table{width:100%;border-collapse:collapse;font-size:14px}thead{background:#e9eee4}th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid #dce2d7}code{background:#e7ece2;padding:2px 5px;border-radius:3px;font-size:.9em}pre{background:#203d35;color:#f1f5df;padding:14px 16px;border-radius:5px;overflow:auto;font-size:13px}.note{background:#e6ede2;border-left:4px solid #517961;padding:12px 16px;margin:14px 0}footer{padding:24px 0;color:#52695b;font-size:13px}</style></head>
+<body><header><div class="shell"><div class="eyebrow">PARALLEL IMPLEMENTATION PLAN · CONTRACT-FIRST ARCHITECTURE</div><h1>不動産評価・商圏分析GIS 実装計画書（v1.2）</h1><p>『<a href="./real-estate-market-gis-design.html">不動産評価・商圏分析GIS 設計書 v1.2</a>』に基づき、機械可読契約（<code>contracts/</code>）を単一真実源（SSOT）として6つの実装トラックを衝突ゼロで統合・検証する計画書。</p></div></header>
+<main class="shell">
+<section id="h-strategy"><h2>01. 契約駆動（Contract-First）と設計原則</h2>
+<p>空間データ・二時点履歴（<code>as_of</code> / <code>known_at</code>）・マルチテナント分離（<strong>デフォルト：<code>DEPLOYMENT_STAMP</code> ／ 選択可：<code>SHARED_RLS</code></strong>）・Lean 4形式証明・本番兼用3層Web UIを一貫した契約の下で実装する。</p>
+<div class="scroll"><table><thead><tr><th>契約ファイル</th><th>役割と検証対象</th></tr></thead><tbody>
+<tr><th><code>contracts/domain-schema.json</code></th><td>テナント分離モード（<code>DEPLOYMENT_STAMP</code> [既定] / <code>SHARED_RLS</code>）、二時点時計、比較事例評価リクエスト／レスポンス、商圏分析リクエスト／レスポンス、PII復号監査、AIガードレール入出力のJSON Schema。</td></tr>
+<tr><th><code>contracts/openapi-cp-v1.yaml</code></th><td>SaaS Control Plane API（テナント作成、分離方式選択、データ許諾<code>dataset_entitlement</code>管理、テナント隔離検証、Fabric同期状態）。</td></tr>
+<tr><th><code>contracts/openapi-gis-v1.yaml</code></th><td>GIS Data Plane API（<code>/v1/valuations</code>、<code>/v1/catchments</code>、<code>/v1/runs/{id}</code>、<code>/v1/tiles/{layer}/{z}/{x}/{y}.mvt</code>、<code>/v1/runs/{id}/reviews</code>、<code>/v1/pii/decrypt</code>、<code>/v1/ai/*</code>）。</td></tr>
+<tr><th><code>contracts/sql-contract.sql</code></th><td>Azure HorizonDB（PostgreSQL 17）＋PostGISの標準テーブル・空間インデックス・RLS・PII分離契約。</td></tr>
+<tr><th><code>contracts/diff-trace-protocol.json</code></th><td>Lean 4 <code>gis-oracle</code> × Pythonコアエンジン × SQLモデル間の3方向差分テスト（3-Way Differential Testing）入出力プロトコル。</td></tr>
+</tbody></table></div></section>
+
+<section id="h-roster"><h2>02. トラック編成と責務分担</h2>
+<div class="scroll"><table><thead><tr><th>トラック</th><th>対象ディレクトリ</th><th>主要成果物と検証基準</th></tr></thead><tbody>
+<tr><th>Track 1: Formal Verification</th><td><code>formal/**</code></td><td>Lean 4（<code>GisSpec</code>）による5大定理の形式証明（<code>sorry</code>ゼロ・独自<code>axiom</code>ゼロ）および差分検証用<code>gis-oracle</code>実行バイナリ。</td></tr>
+<tr><th>Track 2: HorizonDB &amp; PostGIS</th><td><code>db/**</code></td><td><code>001_gis_schema.sql</code>、<code>002_spatial_partitions_indexes.sql</code>（<code>ST_Subdivide</code>対応）、<code>003_rls_and_entitlements.sql</code>（Fail-closed RLS）、<code>004_pii_and_anonymizer.sql</code>（<code>owner_pii</code>＋<code>anon</code>動的マスキング）、シード＆pgTAPテスト。</td></tr>
+<tr><th>Track 3: Python Core, API, Jobs &amp; Routing</th><td><code>api/**</code>, <code>jobs/**</code>, <code>routing/**</code>, <code>fixtures/**</code></td><td>決定論的評価・商圏エンジン（<code>api/engine.py</code>）、FastAPI/HTTPサーバー（<code>api/server.py</code>）、データセット版取込・非同期ワーカー（<code>jobs/</code>）、Valhalla/合成グラフ到達圏アダプタ（<code>routing/</code>）、基準図形（<code>fixtures/</code>）。</td></tr>
+<tr><th>Track 4: 3-Tier Production &amp; Demo Web UI</th><td><code>web/**</code>, <code>docs/real-estate-gis-demo-app.html</code></td><td>本番・デモ兼用BFFサーバー（<code>web/bff/server.mjs</code> &amp; <code>engine.mjs</code>）、①SaaS Control Plane（<code>/control-plane/</code>）、②不動産評価ワークベンチ（<code>/valuation-workbench/</code>）、③商圏分析ワークベンチ（<code>/catchment-workbench/</code>）、E2E検証スイート（<code>web/e2e/run_e2e_tests.mjs</code>）。</td></tr>
+<tr><th>Track 5: Azure IaC, Fabric &amp; AI Guardrails</th><td><code>infra/**</code>, <code>azure.yaml</code></td><td>Bicepによる<code>DEPLOYMENT_STAMP</code>（既定）と<code>SHARED_RLS</code>（選択可）モジュール、<code>pg_diskann</code>根拠検索SQL、Microsoft Fabric OneLake Mirroring＋RLS定義、IaC検証スクリプト。</td></tr>
+<tr><th>Track 6: Oracle Spatial Migration &amp; QA Suites</th><td><code>migration/oracle/**</code>, <code>tests/**</code></td><td>Oracle 19c Spatial（<code>SDO_GEOMETRY</code>）抽出・PostGIS変換・空間照合SQL・AI差分クラスタリング診断、1,000+シード3方向差分テスト、ペネトレーションテスト、負荷テスト。</td></tr>
+</tbody></table></div></section>
+
+<section id="h-repo"><h2>03. リポジトリ構造マップ</h2>
+<pre><code>real-estate-market-framework/
+├── LICENSE                                  # MIT License
+├── README.md                                # SaaS事業者向け概要・設計＆実装総合インデックス
+├── azure.yaml                               # Azure Developer CLI (azd) 定義
+├── docker-compose.dev.yml                   # ローカルPostGIS / API / Web BFF 開発構成
+├── Dockerfile.api                           # Python GIS API &amp; Worker コンテナ定義
+├── Dockerfile.web                           # Node.js 3-Tier Web UI &amp; BFF コンテナ定義
+├── contracts/                               # 機械可読契約（OpenAPI 3.1 / JSON Schema / SQL / Diff Trace）
+├── docs/                                    # 設計書 v1.2・実装計画書・スタンドアロンデモHTML
+├── formal/                                  # Lean 4 形式仕様・5大定理証明・gis-oracle CLI
+├── db/                                      # HorizonDB + PostGIS マイグレーション・シード・pgTAP
+├── api/                                     # Python 決定論GISエンジン・REST API・core-oracle CLI
+├── jobs/                                    # データ取込・ST_Subdivide・非同期分析ジョブワーカー
+├── routing/                                 # Valhalla / Azure Maps / 合成道路ネットワーク到達圏エンジン
+├── fixtures/                                # 基準図形・境界接触・二時点・秘匿メッシュ検証フィクスチャ
+├── web/                                     # 本番・デモ兼用3層Webポータル (control-plane / valuation / catchment) + BFF + E2E
+├── infra/                                   # Bicep (Deployment Stamps [既定] / Shared RLS) + Fabric OneLake + pg_diskann
+├── migration/oracle/                        # Oracle Spatial (SDO_GEOMETRY) 移行パッケージ・空間突合・AI差分診断
+└── tests/                                   # 3方向差分テスト (Lean 4 vs Python vs SQL)・侵入テスト・負荷テスト</code></pre></section>
+
+<section id="h-waves"><h2>04. Wave別実行工程と品質ゲート</h2>
+<ol>
+<li><strong>Wave 0（契約凍結）</strong>：<code>contracts/</code> の5ファイルを作成し、スキーマ整合性を確定。</li>
+<li><strong>Wave 1（Lean 4形式証明 ＆ コアDB/エンジン実装）</strong>：<code>formal/</code> で <code>lake build</code> を通し <code>sorry</code> ゼロを確認。同時に <code>db/</code>、<code>api/</code>、<code>jobs/</code>、<code>routing/</code>、<code>fixtures/</code> を構築。</li>
+<li><strong>Wave 2（本番・デモ兼用3層Web UI ＆ インフラ・Oracle移行）</strong>：<code>web/</code>（3ポータル＋BFF）および <code>docs/real-estate-gis-demo-app.html</code>、<code>infra/</code>、<code>migration/oracle/</code> を実装。</li>
+<li><strong>Wave 3（3方向差分検証・侵入テスト・E2E検証）</strong>：<code>gis-oracle</code> × Python × SQLモデル間の差分テスト、クロステナントRLS突破防止・PII保護・職務分掌のペネトレーションテスト、Web BFF E2Eテストを全件実行。</li>
+</ol></section>
+</main><footer>不動産評価・商圏分析GIS　／　並列実装計画書 v1.2（MIT License）</footer></body></html>

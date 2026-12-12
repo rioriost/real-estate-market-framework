@@ -1,0 +1,83 @@
+openapi: 3.1.0
+info:
+  title: Real Estate Market GIS — SaaS Control Plane API
+  version: 1.2.0
+  description: >
+    Control Plane API for provisioning multi-tenant Real Estate Valuation & Trade-Area GIS tenants.
+    Supports two selectable isolation modes: DEPLOYMENT_STAMP (default: dedicated HorizonDB cluster,
+    Blob Storage, and Azure Key Vault CMK) and SHARED_RLS (selectable: shared HorizonDB cluster with
+    FORCE ROW LEVEL SECURITY and dataset entitlement scoping).
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+paths:
+  /control-plane/v1/tenants:
+    get:
+      summary: List all registered SaaS tenants, isolation modes, and dataset entitlements
+      operationId: listTenants
+      responses:
+        "200":
+          description: List of tenants
+    post:
+      summary: Provision a new tenant (defaults to DEPLOYMENT_STAMP isolation mode)
+      operationId: provisionTenant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - tenant_id
+                - display_name
+              properties:
+                tenant_id:
+                  type: string
+                display_name:
+                  type: string
+                isolation_mode:
+                  type: string
+                  enum: [DEPLOYMENT_STAMP, SHARED_RLS]
+                  default: DEPLOYMENT_STAMP
+                allowed_regions:
+                  type: array
+                  items:
+                    type: string
+                  default: ["13101", "13102", "13103", "13104"]
+                max_zoom:
+                  type: integer
+                  default: 18
+                allow_export:
+                  type: boolean
+                  default: true
+      responses:
+        "201":
+          description: Tenant provisioned with Bicep stamp manifest or shared RLS policy binding
+  /control-plane/v1/tenants/{tenant_id}:
+    get:
+      summary: Get tenant metadata, stamp endpoints, and Fabric OneLake mirroring status
+      operationId: getTenant
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Tenant details
+        "404":
+          description: Tenant not found
+  /control-plane/v1/tenants/{tenant_id}/verify-isolation:
+    post:
+      summary: Run cross-tenant isolation, tile cache key scoping, and fail-closed RLS verification
+      operationId: verifyTenantIsolation
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Isolation audit report confirming zero cross-tenant leakage

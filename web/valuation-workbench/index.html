@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tier 2: 不動産評価・鑑定レビュー Workbench</title>
+  <style>
+    :root { --bg:#f6f4ee; --surface:#fff; --ink:#172026; --muted:#55626b; --border:#d5cfc2; --primary:#0f4c5c; --teal:#0b6e4f; --danger:#9f1239; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Hiragino Sans","Yu Gothic",sans-serif; background:var(--bg); color:var(--ink); line-height:1.55; }
+    header { background:#0f4c5c; color:#fff; padding:18px 28px; display:flex; justify-content:space-between; align-items:center; border-bottom:3px solid #eab308; }
+    header a { color:#fff; text-decoration:none; font-size:0.85rem; margin-left:14px; }
+    .container { max-width:1320px; margin:0 auto; padding:22px 28px; }
+    .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:18px; }
+    .card h2 { margin:0 0 10px; font-size:1.06rem; color:var(--primary); }
+    .row { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-bottom:12px; }
+    label { display:block; font-size:0.78rem; font-weight:700; color:var(--muted); margin-bottom:4px; }
+    input, select { width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:6px; font-size:0.86rem; }
+    button { background:var(--primary); color:#fff; border:none; padding:9px 15px; border-radius:6px; font-weight:700; cursor:pointer; }
+    table { width:100%; border-collapse:collapse; font-size:0.83rem; }
+    th, td { padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; }
+    th { background:#f0ece1; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:700; }
+    .pill.ok { background:#e2f3ec; color:var(--teal); }
+    .pill.ex { background:#ffe4e6; color:var(--danger); }
+    .mono { font-family:monospace; font-size:0.78rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>Tier 2: 不動産評価・鑑定レビュー Workbench</strong> — 二時間軸 (as_of / known_at)・PII監査付き復号・職務分掌(SoD)承認
+    </div>
+    <nav>
+      <a href="/">ポータル</a>
+      <a href="/control-plane/">Tier 1: Control Plane</a>
+      <a href="/catchment-workbench/">Tier 3: 商圏分析</a>
+      <a href="/docs/real-estate-gis-demo-app.html">統合WebUI</a>
+    </nav>
+  </header>
+  <main class="container">
+    <div class="card">
+      <h2>評価パラメータ指定 &amp; 決定論的算定 (POST /v1/valuations/runs)</h2>
+      <div class="row">
+        <div>
+          <label for="as-of">価格時点 (as_of)</label>
+          <input type="date" id="as-of" value="2026-10-01" onchange="runVal()" />
+        </div>
+        <div>
+          <label for="known-at">情報締切日 (known_at)</label>
+          <select id="known-at" onchange="runVal()">
+            <option value="2026-10-01" selected>2026-10-01（標準：事例E除外 → 2,992.5万円）</option>
+            <option value="2026-10-20">2026-10-20（締切延長：事例E採用 → 4件中央値）</option>
+          </select>
+        </div>
+        <div>
+          <label for="radius">検索半径 (m)</label>
+          <select id="radius" onchange="runVal()">
+            <option value="600" selected>600 m</option>
+            <option value="450">450 m（事例不足保留）</option>
+          </select>
+        </div>
+        <div>
+          <label for="area">対象地面積 (m²)</label>
+          <input type="number" id="area" value="150" onchange="runVal()" />
+        </div>
+      </div>
+      <div id="summary-banner" style="padding:12px; background:#e4f0f3; border-radius:8px; font-weight:700;"></div>
+    </div>
+
+    <div class="card">
+      <h2>比較取引事例 証跡一覧（採用・除外理由および動的マスク済地番）</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>事例</th>
+            <th>距離</th>
+            <th>用途地域</th>
+            <th>取引日 / 公表日</th>
+            <th>補正後単価</th>
+            <th>判定</th>
+            <th>理由 / マスク済地番</th>
+          </tr>
+        </thead>
+        <tbody id="ev-tbody"></tbody>
+      </table>
+      <p id="ai-narrative" style="margin-top:12px; font-size:0.86rem; color:var(--primary);"></p>
+    </div>
+  </main>
+  <script>
+    async function runVal() {
+      const payload = {
+        tenant_id: "tenant-mitsui-stamp",
+        as_of: document.getElementById("as-of").value,
+        known_at: document.getElementById("known-at").value,
+        radius_m: Number(document.getElementById("radius").value),
+        area_m2: Number(document.getElementById("area").value)
+      };
+      const res = await fetch("/v1/valuations/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      document.getElementById("summary-banner").textContent =
+        data.status === "completed"
+          ? `試算価格: ${data.total_man_yen.toLocaleString("ja-JP", { minimumFractionDigits: 1 })} 万円（中央値 ${data.median_unit_man_yen.toFixed(2)} 万円/m² × ${data.subject.area_m2} m² / レンジ ${data.range_min_man_yen}〜${data.range_max_man_yen} 万円 / Run ID: ${data.run_id}）`
+          : `算定保留 (${data.status}): 採用件数 ${data.adopted_count} 件 < 最小3件`;
+      document.getElementById("ev-tbody").innerHTML = (data.evidences || [])
+        .map(
+          (e) => `
+          <tr>
+            <td><strong>事例${e.sale_id}</strong></td>
+            <td>${e.distance_m}m</td>
+            <td>${e.zone_category}</td>
+            <td class="mono">${e.tx_end_date} / 公表:${e.published_at}</td>
+            <td><strong>${e.adjusted_unit_man_yen.toFixed(2)}</strong> 万円/m²</td>
+            <td><span class="pill ${e.adopted ? "ok" : "ex"}">${e.adopted ? "採用" : "除外"}</span></td>
+            <td>${e.reason}<br/><span class="mono">${e.lot_number_masked}</span></td>
+          </tr>
+        `
+        )
+        .join("");
+      document.getElementById("ai-narrative").textContent = data.ai_narrative?.summary_ja || "";
+    }
+    runVal();
+  </script>
+</body>
+</html>

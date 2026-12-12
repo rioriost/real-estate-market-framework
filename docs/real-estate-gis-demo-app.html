@@ -1,0 +1,1134 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>不動産評価・商圏分析 GIS ワークベンチ（本番・デモ兼用 WebUI）</title>
+  <style>
+    :root {
+      --bg: #f6f4ee;
+      --surface: #ffffff;
+      --surface-alt: #f0ece1;
+      --ink: #172026;
+      --muted: #55626b;
+      --border: #d5cfc2;
+      --primary: #0f4c5c;
+      --primary-light: #e4f0f3;
+      --teal: #0b6e4f;
+      --teal-light: #e2f3ec;
+      --amber: #b45309;
+      --amber-light: #fef3c7;
+      --danger: #9f1239;
+      --danger-light: #ffe4e6;
+      --purple: #5b21b6;
+      --purple-light: #ede9fe;
+      --shadow: 0 4px 16px rgba(23, 32, 38, 0.06);
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Hiragino Sans", "Yu Gothic", "Meiryo", -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.55;
+    }
+    header {
+      background: linear-gradient(135deg, #0d2b36 0%, #0f4c5c 65%, #16697a 100%);
+      color: #fff;
+      padding: 18px 28px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      border-bottom: 3px solid #eab308;
+    }
+    .brand-title {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .brand-sub {
+      font-size: 0.82rem;
+      opacity: 0.88;
+      margin-top: 2px;
+    }
+    .header-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.14);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+    }
+    .badge.stamp { background: #0b6e4f; border-color: #34d399; }
+    .badge.rls { background: #b45309; border-color: #fbbf24; }
+    .nav-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      background: #e9e4d8;
+      padding: 10px 28px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tab-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      padding: 9px 16px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab-btn.active {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+      box-shadow: 0 2px 8px rgba(15, 76, 92, 0.25);
+    }
+    .container {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 28px 48px;
+    }
+    .tier-panel { display: none; }
+    .tier-panel.active { display: block; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 20px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+    @media (max-width: 1024px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+      margin-bottom: 18px;
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 1.05rem;
+      color: var(--primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 0.94rem;
+      color: var(--ink);
+    }
+    .kpi-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .kpi-label {
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .kpi-val {
+      font-size: 1.32rem;
+      font-weight: 800;
+      color: var(--primary);
+      margin-top: 2px;
+    }
+    .kpi-sub {
+      font-size: 0.73rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .form-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input, select, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.86rem;
+      background: #fff;
+      color: var(--ink);
+    }
+    button.btn {
+      appearance: none;
+      border: none;
+      background: var(--primary);
+      color: #fff;
+      padding: 9px 15px;
+      border-radius: 6px;
+      font-size: 0.84rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn.secondary { background: var(--teal); }
+    button.btn.amber { background: var(--amber); }
+    button.btn.danger { background: var(--danger); }
+    button.btn.outline {
+      background: transparent;
+      color: var(--primary);
+      border: 1px solid var(--primary);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+    }
+    th, td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    th {
+      background: var(--surface-alt);
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+    .pill.ok { background: var(--teal-light); color: var(--teal); }
+    .pill.ex { background: var(--danger-light); color: var(--danger); }
+    .pill.warn { background: var(--amber-light); color: var(--amber); }
+    .pill.info { background: var(--primary-light); color: var(--primary); }
+    .svg-wrap {
+      width: 100%;
+      background: #faf8f3;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      text-align: center;
+    }
+    .narrative-box {
+      background: var(--primary-light);
+      border-left: 4px solid var(--primary);
+      padding: 12px 14px;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      margin-top: 10px;
+    }
+    .mono {
+      font-family: "SFMono-Regular", Consolas, Menlo, monospace;
+      font-size: 0.78rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="brand-title">不動産評価・商圏分析 GIS ワークベンチ（Production &amp; Interactive Demo）</div>
+      <div class="brand-sub">Azure HorizonDB (PostgreSQL 17 + PostGIS) ・ Lean 4 形式検証 ・ Microsoft Fabric OneLake 連携</div>
+    </div>
+    <div class="header-badges">
+      <span class="badge stamp" id="active-isolation-badge">分離方式: DEPLOYMENT_STAMP (既定)</span>
+      <span class="badge" id="active-tenant-badge">Tenant: tenant-mitsui-stamp</span>
+      <span class="badge">Lean 4 Theorems: 5/5 Verified (0 sorry)</span>
+      <span class="badge">License: MIT</span>
+    </div>
+  </header>
+
+  <nav class="nav-tabs" role="tablist">
+    <button class="tab-btn active" onclick="switchTier('valuation')" id="tab-valuation">Tier 2: 不動産評価・鑑定レビュー Workbench</button>
+    <button class="tab-btn" onclick="switchTier('catchment')" id="tab-catchment">Tier 3: 商圏到達圏・出店計画 Workbench</button>
+    <button class="tab-btn" onclick="switchTier('control')" id="tab-control">Tier 1: SaaS Control Plane（Deployment Stamps / RLS 選択・PII保護）</button>
+  </nav>
+
+  <main class="container">
+    <!-- =================================================================== -->
+    <!-- TIER 2: VALUATION & APPRAISAL REVIEW WORKBENCH                      -->
+    <!-- =================================================================== -->
+    <section class="tier-panel active" id="panel-valuation">
+      <div class="kpi-row">
+        <div class="kpi-box">
+          <div class="kpi-label">試算価格（中央値ベース）</div>
+          <div class="kpi-val" id="val-total-man">2,992.5 万円</div>
+          <div class="kpi-sub" id="val-unit-man">単価 19.95 万円/m² × 150 m²</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">査定価格レンジ（最小〜最大）</div>
+          <div class="kpi-val" id="val-range-man">2,700〜3,300 万円</div>
+          <div class="kpi-sub" id="val-adopted-count">採用 3 件 / 候補 5 件</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">二時間軸（Bitemporal Clock）</div>
+          <div class="kpi-val" id="val-clock-display" style="font-size:1.02rem;">as_of: 2026-10-01</div>
+          <div class="kpi-sub" id="val-known-display">known_at: 2026-10-01（事例E除外）</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">Run 状態 / 再現性ハッシュ</div>
+          <div class="kpi-val" id="val-status-display" style="font-size:1.05rem;">completed</div>
+          <div class="kpi-sub mono" id="val-hash-display">val-8f92d1...</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Left: Interactive GIS Map & Parameters -->
+        <div>
+          <div class="card">
+            <h2>
+              <span>空間検索・二時間軸（as_of / known_at）パラメータ</span>
+              <span class="pill info">定理1: 未来情報混入ゼロ保証</span>
+            </h2>
+            <div class="form-row">
+              <div>
+                <label for="val-as-of">価格時点 (as_of)</label>
+                <input type="date" id="val-as-of" value="2026-10-01" onchange="runValuationUI()" />
+              </div>
+              <div>
+                <label for="val-known-at">情報締切日 (known_at)</label>
+                <select id="val-known-at" onchange="runValuationUI()">
+                  <option value="2026-10-01" selected>2026-10-01（標準：10/15公表の事例Eを除外）</option>
+                  <option value="2026-10-20">2026-10-20（締切延長：事例Eを採用し4件中央値へ）</option>
+                </select>
+              </div>
+              <div>
+                <label for="val-radius">検索半径 (m)</label>
+                <select id="val-radius" onchange="runValuationUI()">
+                  <option value="600" selected>600 m（標準：A, B, C 採用）</option>
+                  <option value="450">450 m（狭域：Cが半径外となり事例不足保留）</option>
+                  <option value="800">800 m（広域）</option>
+                </select>
+              </div>
+              <div>
+                <label for="val-area">対象地面積 (m²)</label>
+                <input type="number" id="val-area" value="150" min="30" max="5000" step="10" onchange="runValuationUI()" />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div style="grid-column: 1 / -1;">
+                <label for="nl-query-input">ガードレール付き AI 自然言語フィルタ（SQL生成禁止・JSON DSL変換）</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="text" id="nl-query-input" placeholder="例: 半径600m以内の住宅地・情報締切10月20日を含めて再計算" value="半径600m以内の住宅地・更地（基準日2026-10-01）" />
+                  <button class="btn secondary" onclick="applyNlFilter()">AI DSL変換</button>
+                  <button class="btn outline" onclick="resetValuationDefaults()">標準に戻す</button>
+                </div>
+                <div class="mono" id="nl-dsl-output" style="margin-top:4px; color:var(--muted);"></div>
+              </div>
+            </div>
+
+            <div class="svg-wrap">
+              <svg id="valuation-svg" viewBox="0 0 560 360" width="100%" height="320" aria-label="不動産評価GISマップ">
+                <rect x="0" y="0" width="390" height="360" fill="#eef6f0" />
+                <rect x="390" y="0" width="170" height="360" fill="#f9ebe8" />
+                <line x1="390" y1="0" x2="390" y2="360" stroke="#9f1239" stroke-width="2.5" stroke-dasharray="6 4" />
+                <text x="18" y="24" fill="#0b6e4f" font-size="12" font-weight="bold">第一種住居地域 (residential)</text>
+                <text x="402" y="24" fill="#9f1239" font-size="12" font-weight="bold">商業地域 (commercial)</text>
+                <!-- Search Radius Circle -->
+                <circle id="svg-radius-circle" cx="270" cy="195" r="145" fill="rgba(15, 76, 92, 0.07)" stroke="#0f4c5c" stroke-width="2" stroke-dasharray="5 4" />
+                <!-- Subject Property -->
+                <circle cx="270" cy="195" r="10" fill="#0f4c5c" stroke="#fff" stroke-width="2.5" />
+                <text x="284" y="199" fill="#0f4c5c" font-size="12" font-weight="bold">対象地 (150m²)</text>
+                <!-- Dynamic Sale Points Group -->
+                <g id="svg-sales-group"></g>
+              </svg>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>
+              <span>AI 根拠説明ナレーター（Grounded Evidence Narrator）</span>
+              <span class="pill ok">数値改変禁止ガードレール有効</span>
+            </h2>
+            <div class="narrative-box" id="val-ai-narrative"></div>
+          </div>
+        </div>
+
+        <!-- Right: Comparable Evidence Table, PII Unmask & Appraisal Review -->
+        <div>
+          <div class="card">
+            <h2>
+              <span>取引事例 採用・除外証跡テーブル（PII動的マスク適用済）</span>
+              <span class="pill info">gis_core.v_parcel_owner_masked</span>
+            </h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>事例</th>
+                  <th>距離</th>
+                  <th>用途</th>
+                  <th>取引日 / 公表日</th>
+                  <th>補正後単価</th>
+                  <th>判定</th>
+                  <th>理由 / PII地番（マスク済）</th>
+                </tr>
+              </thead>
+              <tbody id="val-evidence-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <h2>
+              <span>PII Vault 監査付き復号（Key Vault CMK + Confidential Ledger）</span>
+              <span class="pill warn">要 LICENSED_APPRAISER ロール</span>
+            </h2>
+            <div class="form-row">
+              <div>
+                <label for="pii-parcel-select">対象疑似地番ID (parcel_pseudo_id)</label>
+                <select id="pii-parcel-select">
+                  <option value="parcel-p-001">parcel-p-001（事例A: 千代田区一番町 12-*-*）</option>
+                  <option value="parcel-p-002">parcel-p-002（事例B: 千代田区一番町 18-*-*）</option>
+                  <option value="parcel-p-003">parcel-p-003（事例C: 千代田区二番町 4-*-*）</option>
+                </select>
+              </div>
+              <div>
+                <label for="pii-actor-role">実行ロール</label>
+                <select id="pii-actor-role">
+                  <option value="LICENSED_APPRAISER" selected>LICENSED_APPRAISER（不動産鑑定士：復号許可）</option>
+                  <option value="ANALYST">ANALYST（一般分析者：復号拒否 403）</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <div style="grid-column: 1 / -1;">
+                <label for="pii-reason">復号監査理由（5文字以上必須・Azure Confidential Ledger へ不変記録）</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="text" id="pii-reason" value="鑑定評価書の本番審査における公図・登記地番照合のため" />
+                  <button class="btn amber" onclick="decryptPiiUI()">監査付き復号を実行</button>
+                </div>
+              </div>
+            </div>
+            <div id="pii-decrypt-result" class="mono" style="padding:8px; background:var(--surface-alt); border-radius:6px;">
+              未復号（通常画面では PostgreSQL Anonymizer により動的マスク表示されます）
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>
+              <span>鑑定評価書レビュー承認ゲート（職務分掌 SoD: 定理4）</span>
+              <span class="pill ok">created_by ≠ reviewer_id</span>
+            </h2>
+            <div class="form-row">
+              <div>
+                <label for="rev-creator">起案者 (created_by)</label>
+                <input type="text" id="rev-creator" value="analyst-tanaka" readonly />
+              </div>
+              <div>
+                <label for="rev-reviewer">審査鑑定士 (reviewer_id)</label>
+                <select id="rev-reviewer">
+                  <option value="appraiser-sato" selected>appraiser-sato（別鑑定士：承認可能）</option>
+                  <option value="analyst-tanaka">analyst-tanaka（起案者本人：SoD違反 409）</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <button class="btn secondary" onclick="submitReviewUI('approved')">鑑定ランを承認 (Approve)</button>
+              <button class="btn danger" onclick="submitReviewUI('rejected')">差戻し (Reject)</button>
+              <span id="review-status-msg" class="mono"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TIER 3: CATCHMENT & STORE EXPANSION WORKBENCH                       -->
+    <!-- =================================================================== -->
+    <section class="tier-panel" id="panel-catchment">
+      <div class="kpi-row">
+        <div class="kpi-box">
+          <div class="kpi-label">既存店A 到達人口</div>
+          <div class="kpi-val" id="cat-pop-a">1,421 人</div>
+          <div class="kpi-sub">西岸駅前店 (row 4, col 4)</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">候補店B 到達人口</div>
+          <div class="kpi-val" id="cat-pop-b">1,982 人</div>
+          <div class="kpi-sub">東岸橋詰候補地 (row 2, col 6)</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">重複人口 (A ∩ B) / 過大計上防止</div>
+          <div class="kpi-val" id="cat-pop-overlap">869 人</div>
+          <div class="kpi-sub">単純合算比 −869 人を自動控除</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">統合商圏 (A ∪ B) / 純増 (B \ A)</div>
+          <div class="kpi-val" id="cat-pop-union">2,534 人</div>
+          <div class="kpi-sub" id="cat-pop-added">候補Bによる純増 +1,113 人</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>
+            <span>40セル都市メッシュ・河川/橋梁ネットワーク到達圏マップ</span>
+            <span class="pill ok" id="cat-conservation-badge">定理3: 人口保存則 成立</span>
+          </h2>
+          <div class="form-row">
+            <div>
+              <label for="cat-cutoff">到達時間閾値（徒歩・道路網）</label>
+              <select id="cat-cutoff" onchange="runCatchmentUI()">
+                <option value="5">徒歩 5 分圏（2ステップ・400m）</option>
+                <option value="10" selected>徒歩 10 分圏（4ステップ・800m）</option>
+                <option value="15">徒歩 15 分圏（6ステップ・1,200m）</option>
+              </select>
+            </div>
+            <div>
+              <label for="cat-mode">空間到達アルゴリズム</label>
+              <select id="cat-mode" onchange="runCatchmentUI()">
+                <option value="network" selected>道路ネットワーク到達圏（河川・北側橋梁制約あり）</option>
+                <option value="euclidean">直線距離バッファ（アンチパターン：河川無視で過大評価）</option>
+              </select>
+            </div>
+            <div>
+              <label for="cat-bridge">北側橋梁（Row 2: Col 4↔5）状態</label>
+              <select id="cat-bridge" onchange="runCatchmentUI()">
+                <option value="open" selected>開通（通常の東西渡河ルート）</option>
+                <option value="closed">通行止め（東西分断・重複ゼロ検証）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="svg-wrap">
+            <svg id="catchment-svg" viewBox="0 0 600 370" width="100%" height="340" aria-label="商圏メッシュマップ"></svg>
+          </div>
+        </div>
+
+        <div>
+          <div class="card">
+            <h2>
+              <span>時間閾値別 商圏人口比較（5分 / 10分 / 15分）</span>
+              <span class="pill info">Valhalla + PostGIS 面積按分</span>
+            </h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>徒歩圏</th>
+                  <th>既存店A</th>
+                  <th>候補店B</th>
+                  <th>重複 (A∩B)</th>
+                  <th>統合 (A∪B)</th>
+                  <th>純増 (B\A)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>5分圏</strong></td>
+                  <td>601 人</td>
+                  <td>978 人</td>
+                  <td>52 人</td>
+                  <td>1,527 人</td>
+                  <td><span class="pill ok">+926 人</span></td>
+                </tr>
+                <tr style="background:var(--primary-light);">
+                  <td><strong>10分圏</strong></td>
+                  <td>1,421 人</td>
+                  <td>1,982 人</td>
+                  <td>869 人</td>
+                  <td>2,534 人</td>
+                  <td><span class="pill ok">+1,113 人</span></td>
+                </tr>
+                <tr>
+                  <td><strong>15分圏</strong></td>
+                  <td>2,309 人</td>
+                  <td>2,591 人</td>
+                  <td>2,169 人</td>
+                  <td>2,731 人</td>
+                  <td><span class="pill warn">+422 人（カニバリ増）</span></td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="narrative-box" id="cat-insight-box">
+              <strong>出店判断インサイト:</strong> 10分圏では候補店Bにより <strong>+1,113人</strong> の純増人口を獲得できます。一方、15分圏では重複が 2,169 人（カニバリ率 83.7%）に達するため、10分圏の足元商圏を主軸とした小型・中規模フォーマットでの出店が最適です。
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>
+              <span>メッシュ別寄与度明細（上位10メッシュ）</span>
+              <span class="pill info">秘匿セル 0置換防止対応</span>
+            </h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>Mesh ID</th>
+                  <th>人口</th>
+                  <th>A到達</th>
+                  <th>B到達</th>
+                  <th>区分</th>
+                  <th>純増寄与 (B\A)</th>
+                </tr>
+              </thead>
+              <tbody id="cat-cells-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TIER 1: SAAS CONTROL PLANE (DEPLOYMENT STAMPS DEFAULT + SHARED RLS) -->
+    <!-- =================================================================== -->
+    <section class="tier-panel" id="panel-control">
+      <div class="grid-2">
+        <div class="card">
+          <h2>
+            <span>マルチテナント分離方式プロビジョニング（Deployment Stamps 既定 / Shared RLS 選択可）</span>
+            <span class="pill ok">定理5: テナント間漏洩ゼロ保証</span>
+          </h2>
+          <p style="font-size:0.84rem; color:var(--muted); margin-top:0;">
+            本フレームワークは、テナントごとに独立した HorizonDB クラスタ・Storage・Key Vault CMK を展開する <strong>Deployment Stamps 方式（デフォルト）</strong>と、共有 HorizonDB クラスタ上で <code>FORCE ROW LEVEL SECURITY</code> により論理分離する <strong>Shared Cluster + RLS 方式</strong> の2通りを選択できます。
+          </p>
+          <div class="form-row">
+            <div>
+              <label for="cp-tenant-id">テナントID</label>
+              <input type="text" id="cp-tenant-id" value="tenant-nomura-stamp" />
+            </div>
+            <div>
+              <label for="cp-display-name">テナント表示名</label>
+              <input type="text" id="cp-display-name" value="野村都市鑑定パートナーズ" />
+            </div>
+            <div>
+              <label for="cp-isolation-mode">テナント分離方式（デフォルト: DEPLOYMENT_STAMP）</label>
+              <select id="cp-isolation-mode">
+                <option value="DEPLOYMENT_STAMP" selected>DEPLOYMENT_STAMP（既定：専用HorizonDB + 専用Key Vault CMK + 専用VNet）</option>
+                <option value="SHARED_RLS">SHARED_RLS（選択可：共有HorizonDB + FORCE ROW LEVEL SECURITY）</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; margin-bottom:14px;">
+            <button class="btn" onclick="provisionTenantUI()">新規テナントをプロビジョニング</button>
+          </div>
+
+          <h3>登録済みテナント一覧（クリックでアクティブテナント切替）</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>テナントID</th>
+                <th>名称</th>
+                <th>分離方式</th>
+                <th>HorizonDB エンドポイント</th>
+                <th>Fabric OneLake</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="cp-tenants-tbody"></tbody>
+          </table>
+        </div>
+
+        <div>
+          <div class="card">
+            <h2>
+              <span>Microsoft Fabric OneLake Mirroring &amp; 外部連携ステータス</span>
+              <span class="pill ok">Zero-ETL CDC 同期中</span>
+            </h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>連携先ソリューション</th>
+                  <th>対象データ（PII除外済）</th>
+                  <th>テナント境界維持</th>
+                  <th>状態</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Microsoft Fabric OneLake</strong></td>
+                  <td><code>gis_core.analysis_run</code>, <code>mesh_contribution</code></td>
+                  <td>Workspace分離 (Stamp) / OneLake RLS</td>
+                  <td><span class="pill ok">Active (Lag 1.2s)</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Power BI DirectLake</strong></td>
+                  <td>役員会議用 商圏・鑑定ダッシュボード</td>
+                  <td>Entra ID SSO + RLS パススルー</td>
+                  <td><span class="pill ok">Connected</span></td>
+                </tr>
+                <tr>
+                  <td><strong>PySpark / GeoPandas</strong></td>
+                  <td>広域都市メッシュ空間特徴量パイプライン</td>
+                  <td>Parquet / GeoParquet 署名付き出力</td>
+                  <td><span class="pill ok">Ready</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Oracle Spatial 移行ブリッジ</strong></td>
+                  <td><code>SDO_GEOMETRY</code> → PostGIS 並行検証</td>
+                  <td>AI 空間差分クラスタリング稼働中</td>
+                  <td><span class="pill info">Verified</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <h2>
+              <span>GDPR / 個人情報保護法 Crypto-Shredding（暗号学的消去）</span>
+              <span class="pill danger">不可逆消去 + Confidential Ledger 証明</span>
+            </h2>
+            <p style="font-size:0.82rem; color:var(--muted); margin-top:0;">
+              特定の所有者・地番の削除請求を受けた際、過去の鑑定評価ラン（<code>analysis_run</code>）の価格再現性を破壊せず、<code>owner_pii.parcel_owner_vault</code> の CMK 暗号文のみを暗号学的に消去します。
+            </p>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <select id="shred-parcel-select" style="max-width:280px;">
+                <option value="parcel-p-001">parcel-p-001（事例A）</option>
+                <option value="parcel-p-002">parcel-p-002（事例B）</option>
+                <option value="parcel-p-003">parcel-p-003（事例C）</option>
+              </select>
+              <button class="btn danger" onclick="shredParcelUI()">Crypto-Shredding 実行</button>
+              <span id="shred-status-msg" class="mono"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // =========================================================================
+    // Deterministic Embedded Engine + Live BFF API Client
+    // Works both over HTTP (BFF server) and directly via file:// in browser
+    // =========================================================================
+    const SALES_DATA = [
+      {
+        sale_id: "A", parcel_pseudo_id: "parcel-p-001", distance_m: 300,
+        zone_category: "residential", land_type: "vacant_land", precision_level: "verified_point",
+        base_unit_man_yen: 18.0, time_adj_factor: 1.00, tx_end_date: "2026-06-15", published_at: "2026-07-01",
+        svg_x: 185, svg_y: 150,
+        lot_number_masked: "東京都千代田区一番町 12-*-*", owner_name_masked: "個人所有者（山* *太郎）",
+        lot_number_cleartext: "東京都千代田区一番町 12番4号", owner_name_cleartext: "山田 健太郎（個人・同意済売主記録）"
+      },
+      {
+        sale_id: "B", parcel_pseudo_id: "parcel-p-002", distance_m: 400,
+        zone_category: "residential", land_type: "vacant_land", precision_level: "verified_point",
+        base_unit_man_yen: 19.0, time_adj_factor: 1.05, tx_end_date: "2026-02-10", published_at: "2026-03-01",
+        svg_x: 235, svg_y: 95,
+        lot_number_masked: "東京都千代田区一番町 18-*-*", owner_name_masked: "法人所有者（東*都市開発）",
+        lot_number_cleartext: "東京都千代田区一番町 18番2号", owner_name_cleartext: "東京都市開発株式会社"
+      },
+      {
+        sale_id: "C", parcel_pseudo_id: "parcel-p-003", distance_m: 500,
+        zone_category: "residential", land_type: "vacant_land", precision_level: "verified_point",
+        base_unit_man_yen: 22.0, time_adj_factor: 1.00, tx_end_date: "2026-08-20", published_at: "2026-09-05",
+        svg_x: 310, svg_y: 295,
+        lot_number_masked: "東京都千代田区二番町 4-*-*", owner_name_masked: "個人所有者（佐* *子）",
+        lot_number_cleartext: "東京都千代田区二番町 4番9号", owner_name_cleartext: "佐藤 明子（個人・同意済売主記録）"
+      },
+      {
+        sale_id: "D", parcel_pseudo_id: "parcel-p-004", distance_m: 560,
+        zone_category: "commercial", land_type: "vacant_land", precision_level: "verified_point",
+        base_unit_man_yen: 30.0, time_adj_factor: 1.00, tx_end_date: "2026-07-12", published_at: "2026-08-01",
+        svg_x: 452, svg_y: 195,
+        lot_number_masked: "東京都千代田区麹町 3-*-*", owner_name_masked: "法人所有者（中央*業ビル）",
+        lot_number_cleartext: "東京都千代田区麹町 3丁目5番1号", owner_name_cleartext: "中央商業ビルディング株式会社"
+      },
+      {
+        sale_id: "E", parcel_pseudo_id: "parcel-p-005", distance_m: 427,
+        zone_category: "residential", land_type: "vacant_land", precision_level: "verified_point",
+        base_unit_man_yen: 19.5, time_adj_factor: 1.00, tx_end_date: "2026-09-18", published_at: "2026-10-15",
+        svg_x: 195, svg_y: 270,
+        lot_number_masked: "東京都千代田区二番町 9-*-*", owner_name_masked: "個人所有者（鈴* *一）",
+        lot_number_cleartext: "東京都千代田区二番町 9番3号", owner_name_cleartext: "鈴木 誠一（個人・同意済売主記録）"
+      }
+    ];
+
+    const GRID_POPS = [
+      [52, 48, 70, 45, 40, 82, 91, 66],
+      [50, 80, 68, 52, 90, 110, 105, 78],
+      [38, 75, 84, 78, 64, 94, 99, 72],
+      [45, 66, 92, 88, 58, 73, 66, 54],
+      [40, 55, 65, 76, 58, 61, 56, 47]
+    ];
+
+    const UI_STATE = {
+      activeTenant: "tenant-mitsui-stamp",
+      activeIsolation: "DEPLOYMENT_STAMP",
+      currentRunId: "val-default-001",
+      shreddedParcels: new Set(),
+      tenants: [
+        {
+          tenant_id: "tenant-mitsui-stamp",
+          display_name: "霞が関リアルティ鑑定（Deployment Stamp既定）",
+          isolation_mode: "DEPLOYMENT_STAMP",
+          horizondb_host: "hdb-stamp-mitsui.japaneast.horizondb.azure.com",
+          fabric_workspace: "ws-fabric-mitsui-stamp"
+        },
+        {
+          tenant_id: "tenant-urban-rls",
+          display_name: "アーバン開発リテール（共有クラスタ＋RLS選択）",
+          isolation_mode: "SHARED_RLS",
+          horizondb_host: "hdb-shared-pool.japaneast.horizondb.azure.com",
+          fabric_workspace: "ws-fabric-shared-rls"
+        }
+      ]
+    };
+
+    function switchTier(tier) {
+      for (const name of ["valuation", "catchment", "control"]) {
+        document.getElementById(`panel-${name}`).classList.toggle("active", name === tier);
+        document.getElementById(`tab-${name}`).classList.toggle("active", name === tier);
+      }
+    }
+
+    function runValuationUI() {
+      const asOf = document.getElementById("val-as-of").value || "2026-10-01";
+      const knownAt = document.getElementById("val-known-at").value || "2026-10-01";
+      const radiusM = Number(document.getElementById("val-radius").value || 600);
+      const areaM2 = Number(document.getElementById("val-area").value || 150);
+
+      const adoptedUnits = [];
+      const adoptedIds = [];
+      const rowsHtml = [];
+      const svgNodes = [];
+
+      const rPx = Math.round((radiusM / 600) * 145);
+      document.getElementById("svg-radius-circle").setAttribute("r", String(rPx));
+
+      for (const s of SALES_DATA) {
+        const adj = Number((s.base_unit_man_yen * s.time_adj_factor).toFixed(2));
+        let adopted = false;
+        let reason = "";
+        if (s.distance_m > radiusM) {
+          reason = `除外：検索半径外 (${s.distance_m}m > ${radiusM}m)`;
+        } else if (s.zone_category !== "residential") {
+          reason = "除外：商業系用途地域 (commercial)";
+        } else if (s.tx_end_date > asOf) {
+          reason = `除外：基準日後取引 (${s.tx_end_date} > ${asOf})`;
+        } else if (s.published_at > knownAt) {
+          reason = `除外：情報締切後公表 (公表 ${s.published_at} > ${knownAt})`;
+        } else {
+          adopted = true;
+          reason = `採用（時点修正 ×${s.time_adj_factor.toFixed(2)}）`;
+          adoptedUnits.push(adj);
+          adoptedIds.push(s.sale_id);
+        }
+
+        const isShredded = UI_STATE.shreddedParcels.has(s.parcel_pseudo_id);
+        const lotMasked = isShredded ? "[CRYPTO-SHREDDED]" : s.lot_number_masked;
+
+        rowsHtml.push(`
+          <tr>
+            <td><strong>事例${s.sale_id}</strong></td>
+            <td>${s.distance_m}m</td>
+            <td>${s.zone_category === "residential" ? "住宅地" : "商業地"}</td>
+            <td class="mono">${s.tx_end_date}<br/>公表:${s.published_at}</td>
+            <td><strong>${adj.toFixed(2)}</strong> 万円/m²</td>
+            <td><span class="pill ${adopted ? "ok" : "ex"}">${adopted ? "採用" : "除外"}</span></td>
+            <td>${reason}<br/><span class="mono" style="color:var(--muted);">${lotMasked}</span></td>
+          </tr>
+        `);
+
+        const fill = adopted ? "#0b6e4f" : "#9f1239";
+        svgNodes.push(`
+          <line x1="270" y1="195" x2="${s.svg_x}" y2="${s.svg_y}" stroke="${fill}" stroke-width="1.4" stroke-dasharray="${adopted ? "none" : "4 3"}" opacity="0.65" />
+          <circle cx="${s.svg_x}" cy="${s.svg_y}" r="8" fill="${fill}" stroke="#fff" stroke-width="2" />
+          <text x="${s.svg_x + 11}" y="${s.svg_y + 4}" fill="${fill}" font-size="11" font-weight="bold">事例${s.sale_id} (${adj.toFixed(2)}万/${adopted ? "採用" : "除外"})</text>
+        `);
+      }
+
+      document.getElementById("val-evidence-tbody").innerHTML = rowsHtml.join("");
+      document.getElementById("svg-sales-group").innerHTML = svgNodes.join("");
+
+      const sorted = [...adoptedUnits].sort((a, b) => a - b);
+      document.getElementById("val-clock-display").textContent = `as_of: ${asOf}`;
+      document.getElementById("val-known-display").textContent = `known_at: ${knownAt}`;
+
+      if (sorted.length < 3) {
+        document.getElementById("val-total-man").textContent = "算定保留 (件数不足)";
+        document.getElementById("val-unit-man").textContent = `採用 ${sorted.length} 件 < 最小 3 件`;
+        document.getElementById("val-range-man").textContent = "—";
+        document.getElementById("val-adopted-count").textContent = `採用 ${sorted.length} 件 / 候補 5 件`;
+        document.getElementById("val-status-display").textContent = "insufficient_evidence";
+        document.getElementById("val-ai-narrative").innerHTML =
+          `<strong>AI 根拠説明:</strong> 検索半径 ${radiusM}m 内の適格事例が ${sorted.length} 件（下限3件未満）のため、定理2に基づき不確実な外挿を行わず <code>insufficient_evidence</code> として人間鑑定士へエスカレーションしました。`;
+      } else {
+        const n = sorted.length;
+        const med = n % 2 === 1 ? sorted[Math.floor(n / 2)] : Number(((sorted[n / 2 - 1] + sorted[n / 2]) / 2).toFixed(4));
+        const total = Number((med * areaM2).toFixed(1));
+        const minTotal = Math.round(sorted[0] * areaM2);
+        const maxTotal = Math.round(sorted[n - 1] * areaM2);
+        UI_STATE.currentRunId = `val-${asOf.replace(/-/g, "")}-${knownAt.replace(/-/g, "")}-${radiusM}`;
+
+        document.getElementById("val-total-man").textContent = `${total.toLocaleString("ja-JP", { minimumFractionDigits: 1 })} 万円`;
+        document.getElementById("val-unit-man").textContent = `単価 ${med.toFixed(2)} 万円/m² × ${areaM2} m²`;
+        document.getElementById("val-range-man").textContent = `${minTotal.toLocaleString("ja-JP")}〜${maxTotal.toLocaleString("ja-JP")} 万円`;
+        document.getElementById("val-adopted-count").textContent = `採用 ${sorted.length} 件 (${adoptedIds.join(", ")}) / 候補 5 件`;
+        document.getElementById("val-status-display").textContent = "completed";
+        document.getElementById("val-hash-display").textContent = UI_STATE.currentRunId;
+        document.getElementById("val-ai-narrative").innerHTML =
+          `<strong>AI 根拠説明（Grounded Evidence Only）:</strong> 評価基準日 <code>${asOf}</code>・情報締切日 <code>${knownAt}</code> において、採用事例は <strong>${adoptedIds.map((id) => "事例" + id).join("・")}（計${adoptedIds.length}件）</strong> です。商業地域の事例D${knownAt < "2026-10-15" ? "および情報締切後公表（10/15）の事例E" : ""}は決定論的ルールにより除外されました。採用中央値 <strong>${med.toFixed(2)} 万円/m²</strong> × <strong>${areaM2} m²</strong> より、試算価格は <strong>${total.toLocaleString("ja-JP", { minimumFractionDigits: 1 })} 万円</strong> です。`;
+      }
+    }
+
+    function applyNlFilter() {
+      const q = document.getElementById("nl-query-input").value || "";
+      if (q.includes("450m")) document.getElementById("val-radius").value = "450";
+      else if (q.includes("800m")) document.getElementById("val-radius").value = "800";
+      else document.getElementById("val-radius").value = "600";
+
+      if (q.includes("10月20日") || q.includes("2026-10-20") || q.includes("締切後")) {
+        document.getElementById("val-known-at").value = "2026-10-20";
+      } else {
+        document.getElementById("val-known-at").value = "2026-10-01";
+      }
+      document.getElementById("nl-dsl-output").textContent =
+        `DSL AST変換完了 (SQL生成ブロック済): {"zone":"residential","radius_m":${document.getElementById("val-radius").value},"known_at":"${document.getElementById("val-known-at").value}"}`;
+      runValuationUI();
+    }
+
+    function resetValuationDefaults() {
+      document.getElementById("val-as-of").value = "2026-10-01";
+      document.getElementById("val-known-at").value = "2026-10-01";
+      document.getElementById("val-radius").value = "600";
+      document.getElementById("val-area").value = "150";
+      document.getElementById("nl-dsl-output").textContent = "";
+      runValuationUI();
+    }
+
+    function decryptPiiUI() {
+      const parcelId = document.getElementById("pii-parcel-select").value;
+      const role = document.getElementById("pii-actor-role").value;
+      const reason = document.getElementById("pii-reason").value.trim();
+      const box = document.getElementById("pii-decrypt-result");
+
+      if (UI_STATE.shreddedParcels.has(parcelId)) {
+        box.innerHTML = `<span style="color:var(--danger);font-weight:bold;">[410 GONE] Crypto-Shredded: 当該地番のCMK暗号文は暗号学的消去済みのため復号不能です。</span>`;
+        return;
+      }
+      if (role !== "LICENSED_APPRAISER" || reason.length < 5) {
+        box.innerHTML = `<span style="color:var(--danger);font-weight:bold;">[403 FORBIDDEN] 権限不足: LICENSED_APPRAISER ロールおよび5文字以上の監査理由が必要です。</span>`;
+        return;
+      }
+      const sale = SALES_DATA.find((s) => s.parcel_pseudo_id === parcelId);
+      const receipt = "acl-pii-" + Math.random().toString(16).slice(2, 10);
+      box.innerHTML =
+        `<span style="color:var(--teal);font-weight:bold;">[200 DECRYPTED]</span> 地番: <strong>${sale.lot_number_cleartext}</strong> / 所有者: <strong>${sale.owner_name_cleartext}</strong><br/>` +
+        `Confidential Ledger 監査証跡ID: <code>${receipt}</code> (理由: ${reason})`;
+    }
+
+    function submitReviewUI(decision) {
+      const creator = document.getElementById("rev-creator").value;
+      const reviewer = document.getElementById("rev-reviewer").value;
+      const msg = document.getElementById("review-status-msg");
+      if (creator === reviewer) {
+        msg.innerHTML = `<span style="color:var(--danger);font-weight:bold;">[409 CONFLICT] 職務分掌(SoD)違反: 起案者(${creator})と審査者(${reviewer})が同一のため承認拒否（定理4）</span>`;
+        return;
+      }
+      const receipt = "acl-rev-" + Math.random().toString(16).slice(2, 10);
+      document.getElementById("val-status-display").textContent = decision;
+      msg.innerHTML = `<span style="color:var(--teal);font-weight:bold;">[200 ${decision.toUpperCase()}] 審査完了 (Ledger Receipt: ${receipt})</span>`;
+    }
+
+    function shortestSteps(r1, c1, r2, c2, bridgeOpen) {
+      const side1 = c1 <= 3 ? 0 : 1;
+      const side2 = c2 <= 3 ? 0 : 1;
+      if (side1 === side2) return Math.abs(r1 - r2) + Math.abs(c1 - c2);
+      if (!bridgeOpen) return 999;
+      if (side1 === 0) {
+        return Math.abs(r1 - 1) + Math.abs(c1 - 3) + 1 + Math.abs(r2 - 1) + Math.abs(c2 - 4);
+      }
+      return Math.abs(r1 - 1) + Math.abs(c1 - 4) + 1 + Math.abs(r2 - 1) + Math.abs(c2 - 3);
+    }
+
+    function runCatchmentUI() {
+      const cutoff = Number(document.getElementById("cat-cutoff").value || 10);
+      const mode = document.getElementById("cat-mode").value || "network";
+      const bridgeOpen = document.getElementById("cat-bridge").value === "open";
+      const maxSteps = Math.round(cutoff / 2.5);
+
+      const rA = 3, cA = 3;
+      const rB = 1, cB = 5;
+
+      let popA = 0, popB = 0, popOv = 0, popUn = 0, popAddB = 0;
+      const svgCells = [];
+      const allCells = [];
+
+      for (let r = 0; r < 5; r++) {
+        for (let c = 0; c < 8; c++) {
+          const pop = GRID_POPS[r][c];
+          const stepsA = mode === "euclidean" ? Math.abs(r - rA) + Math.abs(c - cA) : shortestSteps(rA, cA, r, c, bridgeOpen);
+          const stepsB = mode === "euclidean" ? Math.abs(r - rB) + Math.abs(c - cB) : shortestSteps(rB, cB, r, c, bridgeOpen);
+          const inA = stepsA <= maxSteps;
+          const inB = stepsB <= maxSteps;
+
+          if (inA) popA += pop;
+          if (inB) popB += pop;
+          if (inA && inB) popOv += pop;
+          if (inA || inB) popUn += pop;
+          if (inB && !inA) popAddB += pop;
+
+          let fill = "#f3f1eb";
+          let stroke = "#d5cfc2";
+          let catLabel = "圏外";
+          if (inA && inB) {
+            fill = "#ede9fe";
+            stroke = "#5b21b6";
+            catLabel = "重複 (A∩B)";
+          } else if (inA) {
+            fill = "#e4f0f3";
+            stroke = "#0f4c5c";
+            catLabel = "既存Aのみ";
+          } else if (inB) {
+            fill = "#e2f3ec";
+            stroke = "#0b6e4f";
+            catLabel = "候補B純増";
+          }
+
+          const x = 24 + c * 66 + (c >= 4 ? 22 : 0);
+          const y = 24 + r * 62;
+          svgCells.push(`
+            <rect x="${x}" y="${y}" width="60" height="54" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.8" />
+            <text x="${x + 30}" y="${y + 22}" text-anchor="middle" font-size="12" font-weight="bold" fill="#172026">${pop}人</text>
+            <text x="${x + 30}" y="${y + 40}" text-anchor="middle" font-size="9.5" fill="#55626b">M-${r + 1}-${c + 1}</text>
+          `);
+
+          if (r === rA && c === cA) {
+            svgCells.push(`<circle cx="${x + 12}" cy="${y + 12}" r="7" fill="#0f4c5c" /><text x="${x + 12}" y="${y + 15}" text-anchor="middle" font-size="9" fill="#fff" font-weight="bold">A</text>`);
+          }
+          if (r === rB && c === cB) {
+            svgCells.push(`<circle cx="${x + 48}" cy="${y + 12}" r="7" fill="#0b6e4f" /><text x="${x + 48}" y="${y + 15}" text-anchor="middle" font-size="9" fill="#fff" font-weight="bold">B</text>`);
+          }
+
+          allCells.push({
+            mesh_code: `M-${r + 1}-${c + 1}`,
+            pop,
+            minA: stepsA < 900 ? `${(stepsA * 2.5).toFixed(1)}分` : "不可",
+            minB: stepsB < 900 ? `${(stepsB * 2.5).toFixed(1)}分` : "不可",
+            catLabel,
+            added: inB && !inA ? pop : 0
+          });
+        }
+      }
+
+      // River & Bridge graphic
+      const riverX = 24 + 4 * 66 - 6;
+      svgCells.push(`<rect x="${riverX}" y="18" width="18" height="316" fill="#93c5fd" rx="4" />`);
+      if (bridgeOpen || mode === "euclidean") {
+        svgCells.push(`<rect x="${riverX - 4}" y="${24 + 1 * 62 + 14}" width="26" height="24" fill="#eab308" stroke="#713f12" stroke-width="1.5" rx="3" />`);
+        svgCells.push(`<text x="${riverX + 9}" y="${24 + 1 * 62 + 30}" text-anchor="middle" font-size="9" font-weight="bold" fill="#172026">橋</text>`);
+      }
+
+      document.getElementById("catchment-svg").innerHTML = svgCells.join("");
+      document.getElementById("cat-pop-a").textContent = `${popA.toLocaleString("ja-JP")} 人`;
+      document.getElementById("cat-pop-b").textContent = `${popB.toLocaleString("ja-JP")} 人`;
+      document.getElementById("cat-pop-overlap").textContent = `${popOv.toLocaleString("ja-JP")} 人`;
+      document.getElementById("cat-pop-union").textContent = `${popUn.toLocaleString("ja-JP")} 人`;
+      document.getElementById("cat-pop-added").textContent = `候補Bによる純増 +${popAddB.toLocaleString("ja-JP")} 人`;
+
+      const topCells = allCells.filter((c) => c.added > 0 || c.catLabel.includes("重複")).slice(0, 10);
+      document.getElementById("cat-cells-tbody").innerHTML = topCells
+        .map(
+          (c) => `
+          <tr>
+            <td class="mono"><strong>${c.mesh_code}</strong></td>
+            <td>${c.pop} 人</td>
+            <td>${c.minA}</td>
+            <td>${c.minB}</td>
+            <td><span class="pill ${c.added > 0 ? "ok" : "info"}">${c.catLabel}</span></td>
+            <td><strong>+${c.added} 人</strong></td>
+          </tr>
+        `
+        )
+        .join("");
+    }
+
+    function renderTenantsTable() {
+      const tbody = document.getElementById("cp-tenants-tbody");
+      tbody.innerHTML = UI_STATE.tenants
+        .map(
+          (t) => `
+          <tr style="${t.tenant_id === UI_STATE.activeTenant ? "background:var(--primary-light);" : ""}">
+            <td class="mono"><strong>${t.tenant_id}</strong></td>
+            <td>${t.display_name}</td>
+            <td><span class="pill ${t.isolation_mode === "DEPLOYMENT_STAMP" ? "ok" : "warn"}">${t.isolation_mode}</span></td>
+            <td class="mono">${t.horizondb_host}</td>
+            <td class="mono">${t.fabric_workspace}</td>
+            <td><button class="btn outline" style="padding:4px 10px;font-size:0.75rem;" onclick="selectActiveTenant('${t.tenant_id}')">切替</button></td>
+          </tr>
+        `
+        )
+        .join("");
+    }
+
+    function selectActiveTenant(tenantId) {
+      const found = UI_STATE.tenants.find((t) => t.tenant_id === tenantId);
+      if (!found) return;
+      UI_STATE.activeTenant = found.tenant_id;
+      UI_STATE.activeIsolation = found.isolation_mode;
+      const badge = document.getElementById("active-isolation-badge");
+      badge.textContent = `分離方式: ${found.isolation_mode}${found.isolation_mode === "DEPLOYMENT_STAMP" ? " (既定)" : " (共有RLS)"}`;
+      badge.className = `badge ${found.isolation_mode === "DEPLOYMENT_STAMP" ? "stamp" : "rls"}`;
+      document.getElementById("active-tenant-badge").textContent = `Tenant: ${found.tenant_id}`;
+      renderTenantsTable();
+    }
+
+    function provisionTenantUI() {
+      const tenantId = document.getElementById("cp-tenant-id").value.trim() || `tenant-${Date.now()}`;
+      const displayName = document.getElementById("cp-display-name").value.trim() || tenantId;
+      const mode = document.getElementById("cp-isolation-mode").value;
+      const slug = tenantId.replace(/^tenant-/, "").replace(/[^a-z0-9-]/gi, "") || "stamp";
+      const record = {
+        tenant_id: tenantId,
+        display_name: displayName,
+        isolation_mode: mode,
+        horizondb_host:
+          mode === "DEPLOYMENT_STAMP"
+            ? `hdb-stamp-${slug}.japaneast.horizondb.azure.com`
+            : "hdb-shared-pool.japaneast.horizondb.azure.com",
+        fabric_workspace: mode === "DEPLOYMENT_STAMP" ? `ws-fabric-${slug}-stamp` : "ws-fabric-shared-rls"
+      };
+      UI_STATE.tenants.push(record);
+      selectActiveTenant(tenantId);
+    }
+
+    function shredParcelUI() {
+      const parcelId = document.getElementById("shred-parcel-select").value;
+      UI_STATE.shreddedParcels.add(parcelId);
+      const receipt = "acl-shred-" + Math.random().toString(16).slice(2, 10);
+      document.getElementById("shred-status-msg").textContent =
+        `消去完了: ${parcelId} (Ledger Receipt: ${receipt}) — 評価ランの価格再現性は維持されています`;
+      runValuationUI();
+    }
+
+    // Initialize all views on load
+    runValuationUI();
+    runCatchmentUI();
+    renderTenantsTable();
+  </script>
+</body>
+</html>

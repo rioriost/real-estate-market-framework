@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/rioriost/real-estate-market-framework/contracts/domain-schema.json",
+  "title": "RealEstateMarketGisDomainSchema",
+  "description": "Single Source of Truth (SSOT) domain schema for Multi-Tenant Real Estate Valuation & Trade-Area Catchment GIS on Azure HorizonDB.",
+  "$defs": {
+    "TenantIsolationMode": {
+      "type": "string",
+      "enum": ["DEPLOYMENT_STAMP", "SHARED_RLS"],
+      "default": "DEPLOYMENT_STAMP",
+      "description": "Multi-tenant isolation mode. Default is DEPLOYMENT_STAMP (dedicated HorizonDB cluster, Storage, Key Vault CMK); SHARED_RLS (shared HorizonDB cluster with FORCE ROW LEVEL SECURITY) is selectable."
+    },
+    "BitemporalClock": {
+      "type": "object",
+      "required": ["as_of", "known_at"],
+      "properties": {
+        "as_of": {
+          "type": "string",
+          "format": "date",
+          "description": "Effective valuation/analysis date (YYYY-MM-DD)."
+        },
+        "known_at": {
+          "type": "string",
+          "format": "date",
+          "description": "Information cutoff date (YYYY-MM-DD) preventing future-published data leakage."
+        }
+      }
+    },
+    "DatasetEntitlement": {
+      "type": "object",
+      "required": ["release_id", "allowed_regions", "max_zoom", "allow_export"],
+      "properties": {
+        "release_id": { "type": "string" },
+        "allowed_regions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "max_zoom": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 22
+        },
+        "allow_export": { "type": "boolean" },
+        "expires_at": { "type": "string", "format": "date" }
+      }
+    },
+    "ValuationRequest": {
+      "type": "object",
+      "required": ["subject_id", "land_type", "area_m2", "zone_category", "as_of", "known_at"],
+      "properties": {
+        "subject_id": { "type": "string" },
+        "land_type": { "type": "string", "enum": ["vacant_land", "land_with_building"] },
+        "area_m2": { "type": "number", "exclusiveMinimum": 0 },
+        "zone_category": { "type": "string", "enum": ["residential", "commercial", "industrial"] },
+        "radius_m": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 600 },
+        "min_comps": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3 },
+        "as_of": { "type": "string", "format": "date" },
+        "known_at": { "type": "string", "format": "date" },
+        "release_id": { "type": "string", "default": "rel-2026-q4" },
+        "rule_version": { "type": "string", "default": "val-median-v1" },
+        "overrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["adopt", "reason"],
+            "properties": {
+              "adopt": { "type": "boolean" },
+              "reason": { "type": "string", "minLength": 2 }
+            }
+          }
+        }
+      }
+    },
+    "ComparableDecision": {
+      "type": "object",
+      "required": ["sale_id", "distance_m", "adopted", "reason_code", "reason"],
+      "properties": {
+        "sale_id": { "type": "string" },
+        "distance_m": { "type": "number", "minimum": 0 },
+        "base_unit_price_man_yen_m2": { "type": ["number", "null"] },
+        "adjustment_factor": { "type": ["number", "null"] },
+        "adjusted_unit_price_man_yen_m2": { "type": ["number", "null"] },
+        "adopted": { "type": "boolean" },
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "ADOPTED",
+            "EXCLUDED_ZONE_MISMATCH",
+            "EXCLUDED_PUBLISHED_AFTER_KNOWN_AT",
+            "EXCLUDED_QUARTER_CROSSES_AS_OF",
+            "EXCLUDED_OUTSIDE_RADIUS",
+            "EXCLUDED_LAND_TYPE_MISMATCH",
+            "EXCLUDED_PRECISION_INSUFFICIENT",
+            "EXCLUDED_MANUAL_OVERRIDE",
+            "ADOPTED_MANUAL_OVERRIDE"
+          ]
+        },
+        "reason": { "type": "string" }
+      }
+    },
+    "ValuationResponse": {
+      "type": "object",
+      "required": ["run_id", "tenant_id", "status", "as_of", "known_at", "release_id", "comparables", "invariants"],
+      "properties": {
+        "run_id": { "type": "string" },
+        "tenant_id": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "insufficient_evidence", "approved", "rejected"]
+        },
+        "as_of": { "type": "string", "format": "date" },
+        "known_at": { "type": "string", "format": "date" },
+        "release_id": { "type": "string" },
+        "median_unit_price_man_yen_m2": { "type": ["number", "null"] },
+        "reference_price_yen": { "type": ["integer", "null"] },
+        "reference_price_man_yen": { "type": ["number", "null"] },
+        "min_price_man_yen": { "type": ["number", "null"] },
+        "max_price_man_yen": { "type": ["number", "null"] },
+        "comparables": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ComparableDecision" }
+        },
+        "invariants": {
+          "type": "object",
+          "required": [
+            "bitemporal_no_future_leakage",
+            "valuation_comparable_soundness",
+            "release_immutability_and_sod",
+            "tenant_entitlement_isolation"
+          ],
+          "properties": {
+            "bitemporal_no_future_leakage": { "type": "boolean" },
+            "valuation_comparable_soundness": { "type": "boolean" },
+            "release_immutability_and_sod": { "type": "boolean" },
+            "tenant_entitlement_isolation": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "CatchmentRequest": {
+      "type": "object",
+      "required": ["candidate_site_id", "existing_site_ids", "travel_mode", "threshold_minutes"],
+      "properties": {
+        "candidate_site_id": { "type": "string" },
+        "existing_site_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "travel_mode": { "type": "string", "enum": ["walk", "drive"], "default": "walk" },
+        "direction": { "type": "string", "enum": ["to_site", "from_site"], "default": "to_site" },
+        "threshold_minutes": { "type": "integer", "enum": [5, 10, 15, 20], "default": 10 },
+        "bridge_open": { "type": "boolean", "default": true },
+        "stat_release_id": { "type": "string", "default": "estat-2025-r2" },
+        "road_graph_version": { "type": "string", "default": "valhalla-jp-2026.10" }
+      }
+    },
+    "CatchmentResponse": {
+      "type": "object",
+      "required": [
+        "run_id",
+        "tenant_id",
+        "status",
+        "threshold_minutes",
+        "existing_pop",
+        "candidate_pop",
+        "overlap_pop",
+        "union_pop",
+        "added_pop",
+        "mesh_contributions",
+        "invariants"
+      ],
+      "properties": {
+        "run_id": { "type": "string" },
+        "tenant_id": { "type": "string" },
+        "status": { "type": "string", "enum": ["completed", "unreachable_road", "approved"] },
+        "threshold_minutes": { "type": "integer" },
+        "existing_pop": { "type": "integer", "minimum": 0 },
+        "candidate_pop": { "type": "integer", "minimum": 0 },
+        "overlap_pop": { "type": "integer", "minimum": 0 },
+        "union_pop": { "type": "integer", "minimum": 0 },
+        "added_pop": { "type": "integer", "minimum": 0 },
+        "existing_only_pop": { "type": "integer", "minimum": 0 },
+        "confidential_mesh_count": { "type": "integer", "minimum": 0 },
+        "mesh_contributions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mesh_code", "row", "col", "population", "weight_a", "weight_b", "category"],
+            "properties": {
+              "mesh_code": { "type": "string" },
+              "row": { "type": "integer" },
+              "col": { "type": "integer" },
+              "population": { "type": "integer" },
+              "is_confidential": { "type": "boolean" },
+              "weight_a": { "type": "number", "minimum": 0, "maximum": 1 },
+              "weight_b": { "type": "number", "minimum": 0, "maximum": 1 },
+              "added_pop": { "type": "integer" },
+              "category": { "type": "string", "enum": ["A_ONLY", "B_ONLY", "OVERLAP", "OUTSIDE", "CONFIDENTIAL"] }
+            }
+          }
+        },
+        "invariants": {
+          "type": "object",
+          "required": ["catchment_inclusion_exclusion", "added_pop_non_negative_and_bounded", "tenant_entitlement_isolation"],
+          "properties": {
+            "catchment_inclusion_exclusion": { "type": "boolean" },
+            "added_pop_non_negative_and_bounded": { "type": "boolean" },
+            "tenant_entitlement_isolation": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

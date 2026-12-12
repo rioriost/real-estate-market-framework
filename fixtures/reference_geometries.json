@@ -1,0 +1,201 @@
+{
+  "dataset_release": {
+    "release_id": "rel-2026-q4",
+    "estat_release_id": "estat-2025-r2",
+    "srid": 4326,
+    "coord_transform_ver": "PROJ-9.5-JGD2024",
+    "raw_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "is_frozen": true
+  },
+  "tenants": [
+    {
+      "tenant_id": "tenant-mitsui-stamp",
+      "display_name": "霞が関リアルティ鑑定（Deployment Stamp既定）",
+      "isolation_mode": "DEPLOYMENT_STAMP",
+      "region": "japaneast",
+      "allowed_regions": ["13101", "13102", "13103", "13104"],
+      "max_zoom": 18,
+      "fabric_mirror_enabled": true,
+      "stamp_endpoints": {
+        "horizondb_host": "hdb-stamp-mitsui.japaneast.horizondb.azure.com",
+        "read_replica_host": "hdb-stamp-mitsui-ro.japaneast.horizondb.azure.com",
+        "storage_account": "ststampmitsuigis",
+        "key_vault_uri": "https://kv-stamp-mitsui.vault.azure.net/",
+        "valhalla_endpoint": "https://aca-valhalla-mitsui.internal.japaneast.azurecontainerapps.io",
+        "fabric_onelake_workspace": "ws-fabric-mitsui-stamp"
+      }
+    },
+    {
+      "tenant_id": "tenant-urban-rls",
+      "display_name": "アーバン開発リテール（共有クラスタ＋RLS選択）",
+      "isolation_mode": "SHARED_RLS",
+      "region": "japaneast",
+      "allowed_regions": ["13101", "13102"],
+      "max_zoom": 16,
+      "fabric_mirror_enabled": true,
+      "stamp_endpoints": {
+        "horizondb_host": "hdb-shared-pool.japaneast.horizondb.azure.com",
+        "read_replica_host": "hdb-shared-pool-ro.japaneast.horizondb.azure.com",
+        "storage_account": "stsharedpoolgis",
+        "key_vault_uri": "https://kv-shared-pool.vault.azure.net/",
+        "valhalla_endpoint": "https://aca-valhalla-shared.internal.japaneast.azurecontainerapps.io",
+        "fabric_onelake_workspace": "ws-fabric-shared-rls"
+      }
+    }
+  ],
+  "valuation_subject": {
+    "site_id": "subj-101",
+    "site_name": "対象地（千代田住宅街区・150m²更地）",
+    "region_code": "13101",
+    "zone_category": "residential",
+    "land_type": "vacant_land",
+    "area_m2": 150,
+    "lon": 139.750000,
+    "lat": 35.680000,
+    "svg_x": 270,
+    "svg_y": 195
+  },
+  "comparable_sales": [
+    {
+      "sale_id": "A",
+      "parcel_pseudo_id": "parcel-p-001",
+      "distance_m": 300,
+      "zone_category": "residential",
+      "land_type": "vacant_land",
+      "precision_level": "verified_point",
+      "area_m2": 140,
+      "price_yen": 25200000,
+      "base_unit_man_yen": 18.0,
+      "time_adj_factor": 1.00,
+      "tx_end_date": "2026-06-15",
+      "published_at": "2026-07-01",
+      "lon": 139.746680,
+      "lat": 35.680000,
+      "svg_x": 185,
+      "svg_y": 150,
+      "pii_vault": {
+        "lot_number_masked": "東京都千代田区一番町 12-*-*",
+        "owner_name_masked": "個人所有者（動的マスク済：山* *太郎）",
+        "lot_number_cleartext": "東京都千代田区一番町 12番4号",
+        "owner_name_cleartext": "山田 健太郎（個人・同意済売主記録）",
+        "key_vault_kid": "https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1"
+      }
+    },
+    {
+      "sale_id": "B",
+      "parcel_pseudo_id": "parcel-p-002",
+      "distance_m": 400,
+      "zone_category": "residential",
+      "land_type": "vacant_land",
+      "precision_level": "verified_point",
+      "area_m2": 150,
+      "price_yen": 28500000,
+      "base_unit_man_yen": 19.0,
+      "time_adj_factor": 1.05,
+      "tx_end_date": "2026-02-10",
+      "published_at": "2026-03-01",
+      "lon": 139.750000,
+      "lat": 35.683600,
+      "svg_x": 235,
+      "svg_y": 95,
+      "pii_vault": {
+        "lot_number_masked": "東京都千代田区一番町 18-*-*",
+        "owner_name_masked": "法人所有者（動的マスク済：東*都市開発）",
+        "lot_number_cleartext": "東京都千代田区一番町 18番2号",
+        "owner_name_cleartext": "東京都市開発株式会社",
+        "key_vault_kid": "https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1"
+      }
+    },
+    {
+      "sale_id": "C",
+      "parcel_pseudo_id": "parcel-p-003",
+      "distance_m": 500,
+      "zone_category": "residential",
+      "land_type": "vacant_land",
+      "precision_level": "verified_point",
+      "area_m2": 160,
+      "price_yen": 35200000,
+      "base_unit_man_yen": 22.0,
+      "time_adj_factor": 1.00,
+      "tx_end_date": "2026-08-20",
+      "published_at": "2026-09-05",
+      "lon": 139.753910,
+      "lat": 35.676820,
+      "svg_x": 310,
+      "svg_y": 295,
+      "pii_vault": {
+        "lot_number_masked": "東京都千代田区二番町 4-*-*",
+        "owner_name_masked": "個人所有者（動的マスク済：佐* *子）",
+        "lot_number_cleartext": "東京都千代田区二番町 4番9号",
+        "owner_name_cleartext": "佐藤 明子（個人・同意済売主記録）",
+        "key_vault_kid": "https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1"
+      }
+    },
+    {
+      "sale_id": "D",
+      "parcel_pseudo_id": "parcel-p-004",
+      "distance_m": 560,
+      "zone_category": "commercial",
+      "land_type": "vacant_land",
+      "precision_level": "verified_point",
+      "area_m2": 180,
+      "price_yen": 54000000,
+      "base_unit_man_yen": 30.0,
+      "time_adj_factor": 1.00,
+      "tx_end_date": "2026-07-12",
+      "published_at": "2026-08-01",
+      "lon": 139.756200,
+      "lat": 35.680100,
+      "svg_x": 452,
+      "svg_y": 195,
+      "pii_vault": {
+        "lot_number_masked": "東京都千代田区麹町 3-*-*",
+        "owner_name_masked": "法人所有者（動的マスク済：中央*業ビル）",
+        "lot_number_cleartext": "東京都千代田区麹町 3丁目5番1号",
+        "owner_name_cleartext": "中央商業ビルディング株式会社",
+        "key_vault_kid": "https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1"
+      }
+    },
+    {
+      "sale_id": "E",
+      "parcel_pseudo_id": "parcel-p-005",
+      "distance_m": 427,
+      "zone_category": "residential",
+      "land_type": "vacant_land",
+      "precision_level": "verified_point",
+      "area_m2": 150,
+      "price_yen": 29250000,
+      "base_unit_man_yen": 19.5,
+      "time_adj_factor": 1.00,
+      "tx_end_date": "2026-09-18",
+      "published_at": "2026-10-15",
+      "lon": 139.748430,
+      "lat": 35.676380,
+      "svg_x": 195,
+      "svg_y": 270,
+      "pii_vault": {
+        "lot_number_masked": "東京都千代田区二番町 9-*-*",
+        "owner_name_masked": "個人所有者（動的マスク済：鈴* *一）",
+        "lot_number_cleartext": "東京都千代田区二番町 9番3号",
+        "owner_name_cleartext": "鈴木 誠一（個人・同意済売主記録）",
+        "key_vault_kid": "https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1"
+      }
+    }
+  ],
+  "catchment_grid": {
+    "rows": 5,
+    "cols": 8,
+    "step_minutes": 2.5,
+    "river_between_cols": [3, 4],
+    "bridge_row": 1,
+    "store_a": { "row": 3, "col": 3, "name": "既存店A（西岸駅前店）" },
+    "store_b": { "row": 1, "col": 5, "name": "出店候補B（東岸橋詰候補地）" },
+    "populations": [
+      [52, 48, 70, 45, 40, 82, 91, 66],
+      [50, 80, 68, 52, 90, 110, 105, 78],
+      [38, 75, 84, 78, 64, 94, 99, 72],
+      [45, 66, 92, 88, 58, 73, 66, 54],
+      [40, 55, 65, 76, 58, 61, 56, 47]
+    ]
+  }
+}

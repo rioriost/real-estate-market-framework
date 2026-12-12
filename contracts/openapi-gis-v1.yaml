@@ -1,0 +1,162 @@
+openapi: 3.1.0
+info:
+  title: Real Estate Market GIS — Valuation & Catchment Data Plane API
+  version: 1.2.0
+  description: >
+    Data Plane API for land valuation (comparable sales selection & unit-price adjustment),
+    trade-area catchment analysis (isochrone inclusion-exclusion population deduplication),
+    MVT vector tile serving, Separation-of-Duties (SoD) appraisal review, PII decryption auditing,
+    and guardrailed AI narrative generation.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+paths:
+  /v1/valuations:
+    post:
+      summary: Execute or enqueue a bitemporal comparable-sales land valuation run
+      operationId: createValuationRun
+      parameters:
+        - name: X-Tenant-Id
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deterministic valuation run completed
+        "202":
+          description: Valuation run accepted for async processing
+        "409":
+          description: Idempotency key conflict with different parameters
+  /v1/catchments:
+    post:
+      summary: Execute or enqueue a network isochrone catchment & deduplicated population run
+      operationId: createCatchmentRun
+      parameters:
+        - name: X-Tenant-Id
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deterministic catchment run completed
+        "202":
+          description: Catchment run accepted
+  /v1/runs/{run_id}:
+    get:
+      summary: Retrieve immutable analysis_run status, result metrics, and Lean 4 invariant checks
+      operationId: getRun
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Analysis run detail
+        "404":
+          description: Run not found or outside tenant boundary
+  /v1/runs/{run_id}/evidence:
+    get:
+      summary: Retrieve comparable decisions or mesh contributions with dataset release provenance
+      operationId: getRunEvidence
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Detailed evidence records
+  /v1/runs/{run_id}/reviews:
+    post:
+      summary: Approve or reject a frozen analysis run (enforces Separation of Duties: reviewer != creator)
+      operationId: reviewRun
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Review recorded and anchored to Azure Confidential Ledger
+        "403":
+          description: Separation of Duties violation (creator cannot self-approve)
+        "409":
+          description: Version conflict or un-frozen dataset release
+  /v1/runs/{run_id}/exports:
+    post:
+      summary: Export approved run to GeoJSON or appraisal report within dataset entitlement scope
+      operationId: exportRun
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Entitled export payload
+        "403":
+          description: Export prohibited by dataset entitlement or unapproved run
+  /v1/tiles/{layer}/{z}/{x}/{y}.mvt:
+    get:
+      summary: Retrieve tenant- and entitlement-scoped Mapbox Vector Tile (MVT)
+      operationId: getVectorTile
+      parameters:
+        - name: layer
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [sales, zones, meshes, sites, isochrones]
+        - name: z
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: x
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: y
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Vector tile metadata / features
+        "403":
+          description: Zoom level or layer outside tenant entitlement
+  /v1/pii/decrypt:
+    post:
+      summary: Privileged parcel/sale owner PII decryption with mandatory reason and Confidential Ledger receipt
+      operationId: decryptPii
+      responses:
+        "200":
+          description: Masked or decrypted PII record with audit receipt
+  /v1/ai/nl-filter:
+    post:
+      summary: Convert natural-language query into schema-validated valuation/catchment filter DSL
+      operationId: parseNaturalLanguageFilter
+      responses:
+        "200":
+          description: Validated filter DSL
+  /v1/ai/narrative:
+      post:
+        summary: Generate grounded appraisal/catchment narrative citing only verified evidence IDs
+        operationId: generateGroundedNarrative
+        responses:
+          "200":
+            description: Evidence-cited narrative draft

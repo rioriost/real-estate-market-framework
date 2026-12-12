@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tier 3: 商圏到達圏・出店計画 Workbench</title>
+  <style>
+    :root { --bg:#f6f4ee; --surface:#fff; --ink:#172026; --muted:#55626b; --border:#d5cfc2; --primary:#0f4c5c; --teal:#0b6e4f; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Hiragino Sans","Yu Gothic",sans-serif; background:var(--bg); color:var(--ink); line-height:1.55; }
+    header { background:#0f4c5c; color:#fff; padding:18px 28px; display:flex; justify-content:space-between; align-items:center; border-bottom:3px solid #eab308; }
+    header a { color:#fff; text-decoration:none; font-size:0.85rem; margin-left:14px; }
+    .container { max-width:1320px; margin:0 auto; padding:22px 28px; }
+    .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:18px; }
+    .card h2 { margin:0 0 10px; font-size:1.06rem; color:var(--primary); }
+    .row { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:12px; }
+    label { display:block; font-size:0.78rem; font-weight:700; color:var(--muted); margin-bottom:4px; }
+    select { width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:6px; font-size:0.86rem; }
+    table { width:100%; border-collapse:collapse; font-size:0.83rem; }
+    th, td { padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; }
+    th { background:#f0ece1; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:700; background:#e2f3ec; color:var(--teal); }
+    .mono { font-family:monospace; font-size:0.78rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>Tier 3: 商圏到達圏・出店計画 Workbench</strong> — 道路ネットワーク到達圏・河川/橋梁トポロジ・重複人口控除（定理3）
+    </div>
+    <nav>
+      <a href="/">ポータル</a>
+      <a href="/control-plane/">Tier 1: Control Plane</a>
+      <a href="/valuation-workbench/">Tier 2: 不動産評価</a>
+      <a href="/docs/real-estate-gis-demo-app.html">統合WebUI</a>
+    </nav>
+  </header>
+  <main class="container">
+    <div class="card">
+      <h2>到達圏パラメータ &amp; 人口保存則検証 (POST /v1/catchments/runs)</h2>
+      <div class="row">
+        <div>
+          <label for="cutoff">到達時間閾値</label>
+          <select id="cutoff" onchange="runCat()">
+            <option value="5">徒歩 5 分圏</option>
+            <option value="10" selected>徒歩 10 分圏</option>
+            <option value="15">徒歩 15 分圏</option>
+          </select>
+        </div>
+        <div>
+          <label for="mode">到達アルゴリズム</label>
+          <select id="mode" onchange="runCat()">
+            <option value="network" selected>道路ネットワーク（河川・北側橋梁制約あり）</option>
+            <option value="euclidean">直線距離バッファ（河川無視）</option>
+          </select>
+        </div>
+        <div>
+          <label for="bridge">北側橋梁状態</label>
+          <select id="bridge" onchange="runCat()">
+            <option value="open" selected>開通</option>
+            <option value="closed">通行止め</option>
+          </select>
+        </div>
+      </div>
+      <div id="cat-summary" style="padding:12px; background:#e2f3ec; border-radius:8px; font-weight:700;"></div>
+    </div>
+
+    <div class="card">
+      <h2>メッシュ別人口寄与度（上位12セル）</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Mesh ID</th>
+            <th>人口</th>
+            <th>A到達時間</th>
+            <th>B到達時間</th>
+            <th>区分</th>
+            <th>純増人口 (B\A)</th>
+          </tr>
+        </thead>
+        <tbody id="cat-tbody"></tbody>
+      </table>
+    </div>
+  </main>
+  <script>
+    async function runCat() {
+      const payload = {
+        tenant_id: "tenant-mitsui-stamp",
+        cutoff_minutes: Number(document.getElementById("cutoff").value),
+        geometry_mode: document.getElementById("mode").value,
+        bridge_open: document.getElementById("bridge").value === "open"
+      };
+      const res = await fetch("/v1/catchments/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      document.getElementById("cat-summary").textContent =
+        `既存店A: ${data.pop_a.toLocaleString("ja-JP")}人 / 候補店B: ${data.pop_b.toLocaleString("ja-JP")}人 / 重複(A∩B): ${data.pop_overlap.toLocaleString("ja-JP")}人 / 統合(A∪B): ${data.pop_union.toLocaleString("ja-JP")}人 / 純増(B\\A): +${data.pop_added_b.toLocaleString("ja-JP")}人（人口保存則: ${data.conservation_holds ? "成立" : "不成立"}）`;
+      document.getElementById("cat-tbody").innerHTML = (data.cells || [])
+        .filter((c) => c.category !== "OUTSIDE")
+        .slice(0, 12)
+        .map(
+          (c) => `
+          <tr>
+            <td class="mono"><strong>${c.mesh_code}</strong></td>
+            <td>${c.population} 人</td>
+            <td>${c.minutes_from_a !== null ? c.minutes_from_a + "分" : "不可"}</td>
+            <td>${c.minutes_from_b !== null ? c.minutes_from_b + "分" : "不可"}</td>
+            <td><span class="pill">${c.category}</span></td>
+            <td><strong>+${c.added_pop} 人</strong></td>
+          </tr>
+        `
+        )
+        .join("");
+    }
+    runCat();
+  </script>
+</body>
+</html>

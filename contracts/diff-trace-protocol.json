@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/rioriost/real-estate-market-framework/contracts/diff-trace-protocol.json",
+  "title": "GisThreeWayDifferentialTraceProtocol",
+  "description": "Protocol for 3-Way Differential Testing across (1) Lean 4 executable oracle (gis-oracle), (2) Python core engine (api/engine.py), and (3) HorizonDB SQL evaluation model.",
+  "type": "object",
+  "required": ["seed", "input", "expected_output"],
+  "properties": {
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "input": {
+      "type": "object",
+      "required": [
+        "as_of_days",
+        "known_at_days",
+        "subject_area_m2",
+        "subject_zone",
+        "radius_m",
+        "min_comps",
+        "sales",
+        "meshes",
+        "release_frozen",
+        "creator_id",
+        "reviewer_id",
+        "request_tenant_id",
+        "entitled_max_zoom",
+        "requested_zoom"
+      ],
+      "properties": {
+        "as_of_days": { "type": "integer" },
+        "known_at_days": { "type": "integer" },
+        "subject_area_m2": { "type": "integer", "minimum": 1 },
+        "subject_zone": { "type": "integer", "enum": [1, 2] },
+        "radius_m": { "type": "integer", "minimum": 1 },
+        "min_comps": { "type": "integer", "minimum": 1 },
+        "sales": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "sale_id",
+              "tenant_id",
+              "zone",
+              "distance_m",
+              "tx_start_days",
+              "tx_end_days",
+              "published_days",
+              "adjusted_unit_price_yen_m2",
+              "verified_and_entitled"
+            ],
+            "properties": {
+              "sale_id": { "type": "string" },
+              "tenant_id": { "type": "integer" },
+              "zone": { "type": "integer" },
+              "distance_m": { "type": "integer" },
+              "tx_start_days": { "type": "integer" },
+              "tx_end_days": { "type": "integer" },
+              "published_days": { "type": "integer" },
+              "adjusted_unit_price_yen_m2": { "type": "integer", "minimum": 1 },
+              "verified_and_entitled": { "type": "boolean" }
+            }
+          }
+        },
+        "meshes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mesh_id", "pop", "reach_a", "reach_b", "confidential"],
+            "properties": {
+              "mesh_id": { "type": "string" },
+              "pop": { "type": "integer", "minimum": 0 },
+              "reach_a": { "type": "boolean" },
+              "reach_b": { "type": "boolean" },
+              "confidential": { "type": "boolean" }
+            }
+          }
+        },
+        "release_frozen": { "type": "boolean" },
+        "creator_id": { "type": "integer" },
+        "reviewer_id": { "type": "integer" },
+        "request_tenant_id": { "type": "integer" },
+        "entitled_max_zoom": { "type": "integer" },
+        "requested_zoom": { "type": "integer" }
+      }
+    },
+    "expected_output": {
+      "type": "object",
+      "required": [
+        "adopted_sale_ids",
+        "valuation_status",
+        "reference_price_yen",
+        "pop_a",
+        "pop_b",
+        "pop_overlap",
+        "pop_union",
+        "pop_added_b",
+        "review_allowed",
+        "tile_allowed",
+        "invariants_all_hold"
+      ],
+      "properties": {
+        "adopted_sale_ids": { "type": "array", "items": { "type": "string" } },
+        "valuation_status": { "type": "string", "enum": ["completed", "insufficient_evidence"] },
+        "reference_price_yen": { "type": "integer", "minimum": 0 },
+        "pop_a": { "type": "integer", "minimum": 0 },
+        "pop_b": { "type": "integer", "minimum": 0 },
+        "pop_overlap": { "type": "integer", "minimum": 0 },
+        "pop_union": { "type": "integer", "minimum": 0 },
+        "pop_added_b": { "type": "integer", "minimum": 0 },
+        "review_allowed": { "type": "boolean" },
+        "tile_allowed": { "type": "boolean" },
+        "invariants_all_hold": { "type": "boolean" }
+      }
+    }
+  }
+}
