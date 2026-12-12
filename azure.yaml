@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
 name: real-estate-market-framework
 metadata:
-  template: real-estate-market-framework@1.2.0
+  template: real-estate-market-framework@2.0.0
 infra:
   provider: bicep
   path: infra
@@ -12,9 +12,14 @@ services:
     host: containerapp
     docker:
       path: ./Dockerfile.api
+      context: .
+      remoteBuild: true
   gis-web:
     project: .
     language: js
     host: containerapp
     docker:
       path: ./Dockerfile.web
+      context: .
+      remoteBuild: true
+

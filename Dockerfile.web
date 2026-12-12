@@ -2,7 +2,6 @@ FROM node:22-alpine
 
 WORKDIR /app
 COPY contracts ./contracts
-COPY schemas ./schemas
 COPY fixtures ./fixtures
 COPY docs ./docs
 COPY web ./web

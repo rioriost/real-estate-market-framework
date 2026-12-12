@@ -6,14 +6,13 @@
 //   - SHARED_RLS (Selectable): Shared HorizonDB Pool + FORCE ROW LEVEL SECURITY
 // =============================================================================
 
-targetScope = 'resourceGroup'
+targetScope = 'subscription'
+
+@description('Environment name for azd and resource naming')
+param environmentName string = 'prod'
 
 @description('Primary Azure region for deployment')
-param location string = resourceGroup().location
-
-@description('Environment name (dev, staging, prod)')
-@allowed(['dev', 'staging', 'prod'])
-param environmentName string = 'prod'
+param location string = 'japaneast'
 
 @description('Multi-tenant isolation mode: DEPLOYMENT_STAMP is the default; SHARED_RLS is selectable.')
 @allowed([
@@ -28,63 +27,60 @@ param stampId string = 'mitsui'
 @description('Enable Microsoft Fabric OneLake Zero-ETL CDC Mirroring')
 param enableFabricMirroring bool = true
 
-var resourceToken = toLower(uniqueString(subscription().id, resourceGroup().id, environmentName, stampId))
+@description('Provision dedicated PostgreSQL 17 Flexible Server instance')
+param deployPostgresFlexibleServer bool = false
 
-// 1. User-Assigned Managed Identity (Passwordless Entra ID Auth across ACA, HorizonDB, Key Vault)
-resource managedIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: 'id-gis-${environmentName}-${resourceToken}'
-  location: location
+var resourceToken = take(toLower(uniqueString(subscription().id, environmentName, location, stampId)), 12)
+var commonTags = {
+  'azd-env-name': environmentName
+  workload: 'real-estate-gis-framework'
+  isolationDefault: 'DEPLOYMENT_STAMP'
+  SecurityControl: 'Ignore'
+  CostControl: 'Ignore'
 }
 
-// 2. Log Analytics & Application Insights
-resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
-  name: 'log-gis-${environmentName}-${resourceToken}'
+resource rg 'Microsoft.Resources/resourceGroups@2023-07-01' = {
+  name: 'rg-gis-${environmentName}'
   location: location
-  properties: {
-    sku: {
-      name: 'PerGB2018'
-    }
-    retentionInDays: 90
-  }
+  tags: commonTags
 }
 
-resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
-  name: 'appi-gis-${environmentName}-${resourceToken}'
-  location: location
-  kind: 'web'
-  properties: {
-    Application_Type: 'web'
-    WorkspaceResourceId: logAnalytics.id
-  }
-}
-
-// 3. Dedicated Deployment Stamp Module (Default: DEPLOYMENT_STAMP)
+// 1. Dedicated Deployment Stamp Module (Default: DEPLOYMENT_STAMP)
 module deploymentStamp './modules/deployment-stamp.bicep' = if (tenantIsolationMode == 'DEPLOYMENT_STAMP') {
   name: 'deploy-stamp-${stampId}'
+  scope: rg
   params: {
+    name: stampId
     location: location
+    tags: commonTags
     stampId: stampId
     resourceToken: resourceToken
-    managedIdentityPrincipalId: managedIdentity.properties.principalId
-    managedIdentityId: managedIdentity.id
-    logAnalyticsWorkspaceId: logAnalytics.id
     enableFabricMirroring: enableFabricMirroring
+    deployPostgresFlexibleServer: deployPostgresFlexibleServer
   }
 }
 
-// 4. Shared Cluster + FORCE RLS Module (Selectable: SHARED_RLS)
+// 2. Shared Cluster + FORCE RLS Module (Selectable: SHARED_RLS)
 module sharedRlsCluster './modules/shared-rls-cluster.bicep' = if (tenantIsolationMode == 'SHARED_RLS') {
   name: 'deploy-shared-rls-${environmentName}'
+  scope: rg
   params: {
+    name: environmentName
     location: location
+    tags: commonTags
     resourceToken: resourceToken
-    managedIdentityPrincipalId: managedIdentity.properties.principalId
-    managedIdentityId: managedIdentity.id
-    logAnalyticsWorkspaceId: logAnalytics.id
     enableFabricMirroring: enableFabricMirroring
+    deployPostgresFlexibleServer: deployPostgresFlexibleServer
   }
 }
 
+output AZURE_RESOURCE_GROUP string = rg.name
+output AZURE_LOCATION string = location
+output AZURE_CONTAINER_REGISTRY_NAME string = 'crgis${resourceToken}'
+output AZURE_CONTAINER_REGISTRY_ENDPOINT string = 'crgis${resourceToken}.azurecr.io'
+output AZURE_KEY_VAULT_NAME string = take('kv-st-${stampId}-${resourceToken}', 24)
+output SERVICE_GIS_API_NAME string = 'ca-gis-api-${resourceToken}'
+output SERVICE_GIS_WEB_NAME string = 'ca-gis-web-${resourceToken}'
 output selectedIsolationMode string = tenantIsolationMode
-output managedIdentityClientId string = managedIdentity.properties.clientId
 output fabricMirroringEnabled bool = enableFabricMirroring
+

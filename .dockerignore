@@ -1,6 +1,17 @@
 .git
 .DS_Store
 __pycache__
+*.pyc
+.venv
+.pytest_cache
+.ruff_cache
+.coverage
 node_modules
+web/node_modules
+**/node_modules
+**/__pycache__
 formal/.lake
 .azure
+tests
+quality
+

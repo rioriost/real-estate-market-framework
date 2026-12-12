@@ -3,7 +3,10 @@
   "contentVersion": "1.0.0.0",
   "parameters": {
     "environmentName": {
-      "value": "prod"
+      "value": "${AZURE_ENV_NAME=re-gis-f8k2}"
+    },
+    "location": {
+      "value": "${AZURE_LOCATION=japaneast}"
     },
     "tenantIsolationMode": {
       "value": "DEPLOYMENT_STAMP"
@@ -13,6 +16,10 @@
     },
     "enableFabricMirroring": {
       "value": true
+    },
+    "deployPostgresFlexibleServer": {
+      "value": false
     }
   }
 }
+

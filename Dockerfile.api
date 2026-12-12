@@ -5,7 +5,6 @@ COPY pyproject.toml requirements-lock.txt ./
 RUN pip install --no-cache-dir -r requirements-lock.txt
 
 COPY contracts ./contracts
-COPY schemas ./schemas
 COPY fixtures ./fixtures
 COPY db ./db
 COPY api ./api
@@ -17,6 +16,7 @@ RUN useradd --create-home --uid 10001 gisuser && chown -R gisuser:gisuser /app
 USER gisuser
 
 ENV PORT=8000
+ENV GIS_BIND_HOST=0.0.0.0
 ENV PYTHONPATH=/app
 EXPOSE 8000
 

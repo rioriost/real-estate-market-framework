@@ -59,7 +59,11 @@ async function waitForHealthz(baseUrl, timeoutMs = 8000) {
 
 export async function createManagedPythonUpstream(explicitUrl) {
   const configured =
-    explicitUrl || process.env.GIS_API_UPSTREAM_URL || process.env.API_UPSTREAM_URL || "";
+    explicitUrl ||
+    process.env.GIS_API_UPSTREAM_URL ||
+    process.env.API_UPSTREAM_URL ||
+    process.env.GIS_API_URL ||
+    "";
   if (configured.trim()) {
     return {
       baseUrl: configured.trim().replace(/\/+$/, ""),
