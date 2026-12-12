@@ -22,12 +22,17 @@ async function runTests() {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Health check & default isolation mode = DEPLOYMENT_STAMP
+    // 1. Health check, readiness probe, & default isolation mode = DEPLOYMENT_STAMP
     const healthRes = await fetch(`${baseUrl}/healthz`);
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.default_isolation_mode, "DEPLOYMENT_STAMP");
     assert.deepEqual(health.selectable_isolation_modes, ["DEPLOYMENT_STAMP", "SHARED_RLS"]);
+
+    const readyRes = await fetch(`${baseUrl}/readyz`);
+    assert.equal(readyRes.status, 200);
+    const ready = await readyRes.json();
+    assert.equal(ready.ready, true);
 
     // 2. Control Plane: Provision tenant with default (DEPLOYMENT_STAMP) and selectable (SHARED_RLS)
     const cpStampRes = await fetch(`${baseUrl}/cp/v1/tenants`, {
@@ -116,30 +121,70 @@ async function runTests() {
       assert.equal(cat.conservation_holds, true);
     }
 
-    // 6. Appraisal Review Separation of Duties (SoD)
-    const sodFailRes = await fetch(`${baseUrl}/v1/runs/${val.run_id}/reviews`, {
+    // Polygon areal interpolation mode check
+    const catArealRes = await fetch(`${baseUrl}/v1/catchments/runs`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
-      body: JSON.stringify({ created_by: "analyst-tanaka", reviewer_id: "analyst-tanaka", decision: "approved" }),
+      body: JSON.stringify({
+        cutoff_minutes: 10,
+        bridge_open: true,
+        geometry_mode: "network",
+        interpolation_mode: "areal_polygon",
+      }),
     });
-    assert.equal(sodFailRes.status, 409);
+    assert.equal(catArealRes.status, 200);
+    const catAreal = await catArealRes.json();
+    assert.equal(catAreal.conservation_holds, true);
+    assert.ok(catAreal.pop_union > 0);
+
+    // 6. Appraisal Review Separation of Duties (SoD), Spoofing Block, & Immutability
+    const unknownRunRes = await fetch(`${baseUrl}/v1/runs/val-nonexistent/reviews`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
+      body: JSON.stringify({ reviewer_id: "appraiser-sato", decision: "approved" }),
+    });
+    assert.equal(unknownRunRes.status, 404);
+
+    // Client tries to spoof created_by="someone-else" while reviewer_id="analyst-tanaka" (the actual server creator)
+    const sodSpoofRes = await fetch(`${baseUrl}/v1/runs/${val.run_id}/reviews`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
+      body: JSON.stringify({ created_by: "spoofed-creator", reviewer_id: "analyst-tanaka", decision: "approved" }),
+    });
+    assert.equal(sodSpoofRes.status, 409);
 
     const sodOkRes = await fetch(`${baseUrl}/v1/runs/${val.run_id}/reviews`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
-      body: JSON.stringify({ created_by: "analyst-tanaka", reviewer_id: "appraiser-sato", decision: "approved" }),
+      body: JSON.stringify({ reviewer_id: "appraiser-sato", decision: "approved" }),
     });
     assert.equal(sodOkRes.status, 200);
     const sodOk = await sodOkRes.json();
     assert.ok(sodOk.ledger_receipt_id.startsWith("acl-tx-"));
 
-    // 7. PII Decryption & Crypto-Shredding
+    // Duplicate approval must be rejected by server-side immutability guard
+    const dupReviewRes = await fetch(`${baseUrl}/v1/runs/${val.run_id}/reviews`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
+      body: JSON.stringify({ reviewer_id: "appraiser-suzuki", decision: "approved" }),
+    });
+    assert.equal(dupReviewRes.status, 409);
+
+    // 7. PII Decryption & Crypto-Shredding (Real AES-256-GCM / pgcrypto)
     const piiDeniedRes = await fetch(`${baseUrl}/v1/pii/decrypt`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
       body: JSON.stringify({ parcel_pseudo_id: "parcel-p-001", actor_role: "VIEWER", access_reason: "test reason" }),
     });
     assert.equal(piiDeniedRes.status, 403);
+
+    // Unauthorized role cannot trigger crypto-shredding
+    const shredDeniedRes = await fetch(`${baseUrl}/v1/pii/shred`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
+      body: JSON.stringify({ parcel_pseudo_id: "parcel-p-001", actor_role: "VIEWER", reason: "不正削除試行" }),
+    });
+    assert.equal(shredDeniedRes.status, 403);
 
     const piiOkRes = await fetch(`${baseUrl}/v1/pii/decrypt`, {
       method: "POST",
@@ -157,7 +202,11 @@ async function runTests() {
     const shredRes = await fetch(`${baseUrl}/v1/pii/shred`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Tenant-Id": "tenant-mitsui-stamp" },
-      body: JSON.stringify({ parcel_pseudo_id: "parcel-p-001", reason: "個人情報削除請求" }),
+      body: JSON.stringify({
+        parcel_pseudo_id: "parcel-p-001",
+        actor_role: "PRIVACY_OFFICER",
+        reason: "個人情報削除請求",
+      }),
     });
     assert.equal(shredRes.status, 200);
 

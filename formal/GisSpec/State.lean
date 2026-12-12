@@ -169,4 +169,43 @@ def canAccessFeature
   | some reqTenant =>
       decide (reqTenant = featureTenant) && decide (requestedZoom ≤ entitledMaxZoom)
 
+/-- Crypto-shredded PII vault entry state (`GIS-03`): valuation run output is decoupled from PII key presence. -/
+structure ShreddedValuationRecord where
+  referencePriceYen : Nat
+  piiKeyPresent : Bool
+  deriving DecidableEq, Repr
+
+def cryptoShredRecord (r : ShreddedValuationRecord) : ShreddedValuationRecord :=
+  { r with piiKeyPresent := false }
+
+/-- Fabric OneLake k-anonymity suppression gate (`GIS-06`): suppresses aggregates with `sampleCount < 10`. -/
+def publishKAnonymousStat (sampleCount : Nat) (medianPrice : Nat) : Option Nat :=
+  if sampleCount < 10 then none else some medianPrice
+
+/-- Lease-fenced async worker commit gate (`GIS-11`): accepts completion iff worker fence token matches current job fence token. -/
+def canCommitFencedJob (currentFenceToken workerFenceToken : Nat) : Bool :=
+  decide (0 < currentFenceToken) && decide (workerFenceToken = currentFenceToken)
+
+/-- Dataset staging release lifecycle (`GIS-12`). -/
+inductive ReleaseStage where
+  | staged
+  | validated
+  | published
+  | rejected
+  deriving DecidableEq, Repr
+
+def canPublishRelease (stage : ReleaseStage) : Bool :=
+  match stage with
+  | ReleaseStage.validated => true
+  | _ => false
+
+/-- Grounded AI narrative generator wrapper (`GIS-14`): attaches narrative without mutating deterministic valuation price. -/
+structure GroundedValuationOutput where
+  referencePriceYen : Nat
+  narrativeAttached : Bool
+  deriving DecidableEq, Repr
+
+def attachGroundedNarrative (priceYen : Nat) : GroundedValuationOutput :=
+  { referencePriceYen := priceYen, narrativeAttached := true }
+
 end GisSpec

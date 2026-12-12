@@ -13,12 +13,13 @@ pass/fail acceptance gates strictly mathematical.
 """
 
 from __future__ import annotations
+
 import json
-from typing import Any, Dict, List
+from typing import Any
 
 
-def classify_spatial_discrepancies(diffs: List[Dict[str, Any]]) -> Dict[str, Any]:
-    clusters: Dict[str, List[str]] = {
+def classify_spatial_discrepancies(diffs: list[dict[str, Any]]) -> dict[str, Any]:
+    clusters: dict[str, list[str]] = {
         "WITHIN_TOLERANCE_PASS": [],
         "SRID_DATUM_SHIFT_JGD2000": [],
         "RING_SELF_INTERSECTION_MAKEVALID": [],
@@ -55,5 +56,6 @@ if __name__ == "__main__":
         {"case_id": "CASE-004", "distance_diff_m": 0.001, "area_ratio_diff": 0.015, "price_diff_yen": 0, "legacy_srid": 6668, "had_invalid_ring": True},
     ]
     res = classify_spatial_discrepancies(sample_diffs)
-    assert res["total_cases"] == 4 and res["passed_count"] == 2
+    if res["total_cases"] != 4 or res["passed_count"] != 2:
+        raise RuntimeError(f"Self-test failed: {res}")
     print(json.dumps(res, indent=2, ensure_ascii=False))

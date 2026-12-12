@@ -1,0 +1,53 @@
+{
+  "schema_version": "2.0",
+  "captured_at": "2026-12-12T16:45:00+09:00",
+  "baseline_commit_sha": "9b5b479371b40d1e20995c76ed9539ab1111203c",
+  "repository": "https://github.com/rioriost/real-estate-market-framework",
+  "languages": ["Python", "JavaScript (ESM)", "SQL (PostgreSQL 17 / PostGIS)", "Lean 4", "TLA+", "Bicep"],
+  "toolchains": {
+    "lean": "4.15.0",
+    "python": "3.12.16",
+    "node": "26.15.0",
+    "postgresql": "17.12 (Debian 17.12-1.pgdg12+1)",
+    "postgis": "3.7.0 (GEOS 3.15.1, PROJ 9.9.0)",
+    "bicep": "0.49.2"
+  },
+  "baseline_suite_runs": {
+    "formal_lean4_build": { "status": "PASS", "sorry_count": 0 },
+    "diff_harness_1000": { "status": "PASS", "seeds": 1000, "mismatches": 0, "target": "model-only" },
+    "web_e2e_suite": { "status": "PASS", "tests": 8, "target": "bff-demo-memory" },
+    "penetration_suite": { "status": "PASS", "attacks_blocked": 9, "target": "in-memory-engine" },
+    "concurrency_stress_suite": { "status": "PASS", "requests": 200, "target": "in-memory-engine" },
+    "infra_validator": { "status": "PASS", "target": "static-text-assertions" }
+  },
+  "identified_findings": [
+    "GIS-01",
+    "GIS-02",
+    "GIS-03",
+    "GIS-04",
+    "GIS-05",
+    "GIS-06",
+    "GIS-07",
+    "GIS-08",
+    "GIS-09",
+    "GIS-10",
+    "GIS-11",
+    "GIS-12",
+    "GIS-13",
+    "GIS-14",
+    "GIS-15",
+    "GIS-16"
+  ],
+  "intentional_oracle_allowlist": [
+    {
+      "paths": ["formal/GisSpec/OracleMain.lean", "api/engine.py", "tests/diff-harness/run_diff_10k.py"],
+      "reason": "Independent 3-way formal oracle and reference trace implementations for differential verification",
+      "owner": "GIS Platform Architecture Team"
+    },
+    {
+      "paths": ["api/demo/fixtures_repo.py", "web/bff/engine.mjs", "docs/real-estate-gis-demo-app.html"],
+      "reason": "Standalone offline demo fixtures isolated from production runtime",
+      "owner": "GIS Platform Architecture Team"
+    }
+  ]
+}

@@ -1,13 +1,23 @@
 FROM python:3.12-slim
 
 WORKDIR /app
+COPY pyproject.toml requirements-lock.txt ./
+RUN pip install --no-cache-dir -r requirements-lock.txt
+
 COPY contracts ./contracts
+COPY schemas ./schemas
 COPY fixtures ./fixtures
+COPY db ./db
 COPY api ./api
 COPY jobs ./jobs
 COPY routing ./routing
+COPY migration ./migration
+
+RUN useradd --create-home --uid 10001 gisuser && chown -R gisuser:gisuser /app
+USER gisuser
 
 ENV PORT=8000
+ENV PYTHONPATH=/app
 EXPOSE 8000
 
 CMD ["python3", "api/server.py"]

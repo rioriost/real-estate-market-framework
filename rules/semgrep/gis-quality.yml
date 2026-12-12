@@ -1,0 +1,36 @@
+rules:
+  - id: gis-ai01-no-fixture-in-prod-handler
+    patterns:
+      - pattern-either:
+          - pattern: load_reference_fixtures()
+          - pattern: loadFixtures()
+    paths:
+      include:
+        - api/server.py
+        - api/repositories/postgis_repo.py
+        - web/bff/server.mjs
+    message: "GIS-AI01: Production HTTP server / PostGIS repository must not directly read static reference fixtures; isolate demo fixtures in api/demo or web/bff/engine.mjs."
+    languages: [python, javascript]
+    severity: ERROR
+
+  - id: gis-ai02-no-raw-header-role-trust
+    patterns:
+      - pattern-either:
+          - pattern: self.headers.get("X-Actor-Role", ...)
+          - pattern: req.headers["x-actor-role"]
+    paths:
+      include:
+        - api/server.py
+        - web/bff/server.mjs
+    message: "GIS-AI02: Do not trust raw X-Actor-Role headers directly in HTTP handlers; resolve role through verified Principal in api/security/principal.py."
+    languages: [python, javascript]
+    severity: ERROR
+
+  - id: gis-ai07-no-st-setsrid-as-transform
+    pattern: ST_SetSRID($GEOM, 4326)
+    paths:
+      include:
+        - migration/oracle/
+    message: "GIS-AI07: Do not use ST_SetSRID to relabel non-4326 geometries; use ST_Transform or pyproj CRS transformation."
+    languages: [generic]
+    severity: ERROR

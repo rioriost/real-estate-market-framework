@@ -1,15 +1,48 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/rioriost/real-estate-market-framework/contracts/diff-trace-protocol.json",
-  "title": "GisThreeWayDifferentialTraceProtocol",
-  "description": "Protocol for 3-Way Differential Testing across (1) Lean 4 executable oracle (gis-oracle), (2) Python core engine (api/engine.py), and (3) HorizonDB SQL evaluation model.",
+  "title": "GisDifferentialTraceProtocol",
+  "description": "Protocol for Differential Testing across (1) Lean 4 executable oracle (gis-oracle), (2) Python core engine (api/engine.py), (3) SQLite relational model, and (4) PostgreSQL 17 / PostGIS 3.7 engine.",
   "type": "object",
-  "required": ["seed", "input", "expected_output"],
+  "required": [
+    "seed",
+    "adopted_sale_ids",
+    "valuation_status",
+    "reference_price_yen",
+    "pop_a",
+    "pop_b",
+    "pop_overlap",
+    "pop_union",
+    "pop_added_b",
+    "review_allowed",
+    "tile_allowed",
+    "invariants_all_hold"
+  ],
   "properties": {
     "seed": {
       "type": "integer",
+      "minimum": 1
+    },
+    "adopted_sale_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "valuation_status": {
+      "type": "string",
+      "enum": ["completed", "insufficient_evidence"]
+    },
+    "reference_price_yen": {
+      "type": "integer",
       "minimum": 0
     },
+    "pop_a": { "type": "integer", "minimum": 0 },
+    "pop_b": { "type": "integer", "minimum": 0 },
+    "pop_overlap": { "type": "integer", "minimum": 0 },
+    "pop_union": { "type": "integer", "minimum": 0 },
+    "pop_added_b": { "type": "integer", "minimum": 0 },
+    "review_allowed": { "type": "boolean" },
+    "tile_allowed": { "type": "boolean" },
+    "invariants_all_hold": { "type": "boolean", "const": true },
     "input": {
       "type": "object",
       "required": [

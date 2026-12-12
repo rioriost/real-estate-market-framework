@@ -1,0 +1,15 @@
+{
+  "threshold": 3,
+  "reporters": ["console", "json"],
+  "output": "./quality/jscpd-report",
+  "minLines": 10,
+  "minTokens": 80,
+  "ignore": [
+    "**/node_modules/**",
+    "**/.venv/**",
+    "**/formal/.lake/**",
+    "**/docs/**",
+    "**/fixtures/**",
+    "**/quality/**"
+  ]
+}

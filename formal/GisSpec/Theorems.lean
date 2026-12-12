@@ -172,4 +172,56 @@ theorem thm_unauthenticated_tenant_fails_closed
     canAccessFeature mode none featureTenant entitledMaxZoom requestedZoom = false := by
   rfl
 
+-- =============================================================================
+-- Theorem 6: Crypto-Shredding Preserves Immutable Valuation Price (GIS-03)
+-- =============================================================================
+
+theorem thm_crypto_shred_preserves_valuation (r : ShreddedValuationRecord) :
+    (cryptoShredRecord r).referencePriceYen = r.referencePriceYen ∧
+    (cryptoShredRecord r).piiKeyPresent = false := by
+  unfold cryptoShredRecord
+  exact ⟨rfl, rfl⟩
+
+-- =============================================================================
+-- Theorem 7: Fabric OneLake k-Anonymity Suppression Gate k >= 10 (GIS-06)
+-- =============================================================================
+
+theorem thm_k_anonymity_suppression_gate
+    (sampleCount medianPrice : Nat)
+    (hSmall : sampleCount < 10) :
+    publishKAnonymousStat sampleCount medianPrice = none := by
+  unfold publishKAnonymousStat
+  simp [hSmall]
+
+-- =============================================================================
+-- Theorem 8: Lease Fencing Token Rejects Stale Worker Completion (GIS-11)
+-- =============================================================================
+
+theorem thm_fenced_lease_rejects_stale_worker
+    (currentFenceToken workerFenceToken : Nat)
+    (hStale : workerFenceToken < currentFenceToken) :
+    canCommitFencedJob currentFenceToken workerFenceToken = false := by
+  unfold canCommitFencedJob
+  simp only [Bool.and_eq_false_imp, decide_eq_true_eq]
+  intro _
+  exact decide_eq_false (Nat.ne_of_lt hStale)
+
+-- =============================================================================
+-- Theorem 9: Dataset Staging Requires Validated State Before Publish (GIS-12)
+-- =============================================================================
+
+theorem thm_staging_publish_requires_validated
+    (stage : ReleaseStage)
+    (hPub : canPublishRelease stage = true) :
+    stage = ReleaseStage.validated := by
+  cases stage <;> simp [canPublishRelease] at hPub ⊢
+
+-- =============================================================================
+-- Theorem 10: Grounded AI Narrative Never Mutates Deterministic Price (GIS-14)
+-- =============================================================================
+
+theorem thm_grounded_ai_never_mutates_price (priceYen : Nat) :
+    (attachGroundedNarrative priceYen).referencePriceYen = priceYen := by
+  rfl
+
 end GisSpec

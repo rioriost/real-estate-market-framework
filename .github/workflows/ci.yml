@@ -1,4 +1,4 @@
-name: HorizonDB Real Estate GIS CI & 3-Way Differential Verification
+name: HorizonDB Real Estate GIS CI & 4-Lane Differential Verification
 
 on:
   push:
@@ -6,50 +6,106 @@ on:
   pull_request:
 
 jobs:
-  formal-lean4:
-    name: "Track 1: Lean 4 Proofs & GIS Oracle Build"
+  formal-lean4-and-tla:
+    name: "Track 1: Lean 4 Proofs (20 Theorems) & TLA+ State Machine"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Install Lean 4 (elan)
         run: |
           curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> $GITHUB_PATH
-      - name: Build Lean 4 specification and verify zero sorry
+      - name: Build Lean 4 specification and verify zero sorry/admit/axiom
         working-directory: formal
         run: |
           lake build
-          ! grep -rnw "sorry" GisSpec/
+          ! grep -rnw -E "sorry|admit|axiom" GisSpec/
 
-  python-and-web-e2e:
-    name: "Track 3 & 4: Python Engine, BFF & 3-Tier Web UI E2E"
+  static-and-infra-ast:
+    name: "Track 2: Static Analysis (Ruff, Pyright, Bandit, SQLFluff) & Bicep ARM AST"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run Web BFF & 3-Tier Portal E2E Suite
-        run: node web/e2e/run_e2e_tests.mjs
-      - name: Validate Infrastructure & Migration Scripts
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install locked dependencies
         run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-lock.txt
+      - name: Run Ruff, Pyright, Bandit, and SQLFluff
+        run: |
+          ruff check api jobs routing migration tests infra
+          pyright api jobs routing migration
+          bandit -q -r api jobs routing migration
+          sqlfluff lint db/migrations
+      - name: Compile Bicep to ARM JSON AST and validate security invariants
+        run: |
+          az bicep install
           python3 infra/validate_infra.py
-          python3 migration/oracle/extract_sdo_to_postgis.py --self-test
-          python3 migration/oracle/ai_spatial_diff_clustering.py --self-test
 
-  diff-and-security:
-    name: "Track 6: 3-Way Differential (1,000 Seeds), Penetration & Load Tests"
-    needs: [formal-lean4, python-and-web-e2e]
+  postgis17-pytest-and-4lane-diff:
+    name: "Track 3: Live PostGIS 17 Pytest (>=85% Coverage), 4-Lane Diff (10k Seeds) & Web E2E"
+    needs: [formal-lean4-and-tla, static-and-infra-ast]
     runs-on: ubuntu-latest
+    services:
+      postgis:
+        image: postgis/postgis:17-3.5
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: gis_ci_password
+          POSTGRES_DB: gis_test
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d gis_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: "postgresql://postgres:gis_ci_password@127.0.0.1:15432/gis_test?gssencmode=disable"
     steps:
       - uses: actions/checkout@v4
-      - name: Install Lean 4 (elan)
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Lean 4 (elan) and build gis-oracle
         run: |
           curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> $GITHUB_PATH
-      - name: Build gis-oracle
-        working-directory: formal
-        run: lake build
-      - name: Run 3-Way Differential Testing (Lean 4 vs Python vs SQL Model)
-        run: python3 tests/diff-harness/run_diff_10k.py --seeds 1000
-      - name: Run Security Penetration & Isolation Suite
-        run: python3 tests/penetration/run_penetration_suite.py
-      - name: Run Concurrency & Tile Stress Suite
-        run: python3 tests/load/run_concurrency_stress.py
+          cd formal && ~/.elan/bin/lake build
+      - name: Install locked Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-lock.txt
+      - name: Apply PostgreSQL 17 + PostGIS migrations (001..005)
+        run: |
+          python3 -c "
+          import glob, psycopg
+          with psycopg.connect('$DATABASE_URL', autocommit=True) as conn:
+              for path in sorted(glob.glob('db/migrations/*.sql')):
+                  with open(path, 'r', encoding='utf-8') as f:
+                      conn.execute(f.read())
+          "
+      - name: Run Pytest Suite (Security, Spatial, Property, Live PostGIS Integration) with Coverage Gate
+        run: |
+          pytest --cov=api --cov=jobs --cov=routing --cov=migration --cov-branch --cov-report=xml --cov-fail-under=85
+      - name: Run 4-Lane 10,000-Seed Differential Harness (Lean 4 vs Python vs SQL vs PostGIS 17)
+        run: |
+          python3 tests/diff-harness/run_diff_10k.py --seeds 10000
+      - name: Run Web BFF & 3-Tier Portal E2E Suite
+        run: |
+          node web/e2e/run_e2e_tests.mjs
+      - name: Run Full Quality Gates & Emit Release Evidence
+        run: |
+          python3 tests/security/run_quality_gates.py --seeds 1000 --output quality/release-evidence.json

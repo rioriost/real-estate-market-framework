@@ -19,29 +19,33 @@
 <tr><th>Track 3: Python Core, API, Jobs &amp; Routing</th><td><code>api/**</code>, <code>jobs/**</code>, <code>routing/**</code>, <code>fixtures/**</code></td><td>決定論的評価・商圏エンジン（<code>api/engine.py</code>）、FastAPI/HTTPサーバー（<code>api/server.py</code>）、データセット版取込・非同期ワーカー（<code>jobs/</code>）、Valhalla/合成グラフ到達圏アダプタ（<code>routing/</code>）、基準図形（<code>fixtures/</code>）。</td></tr>
 <tr><th>Track 4: 3-Tier Production &amp; Demo Web UI</th><td><code>web/**</code>, <code>docs/real-estate-gis-demo-app.html</code></td><td>本番・デモ兼用BFFサーバー（<code>web/bff/server.mjs</code> &amp; <code>engine.mjs</code>）、①SaaS Control Plane（<code>/control-plane/</code>）、②不動産評価ワークベンチ（<code>/valuation-workbench/</code>）、③商圏分析ワークベンチ（<code>/catchment-workbench/</code>）、E2E検証スイート（<code>web/e2e/run_e2e_tests.mjs</code>）。</td></tr>
 <tr><th>Track 5: Azure IaC, Fabric &amp; AI Guardrails</th><td><code>infra/**</code>, <code>azure.yaml</code></td><td>Bicepによる<code>DEPLOYMENT_STAMP</code>（既定）と<code>SHARED_RLS</code>（選択可）モジュール、<code>pg_diskann</code>根拠検索SQL、Microsoft Fabric OneLake Mirroring＋RLS定義、IaC検証スクリプト。</td></tr>
-<tr><th>Track 6: Oracle Spatial Migration &amp; QA Suites</th><td><code>migration/oracle/**</code>, <code>tests/**</code></td><td>Oracle 19c Spatial（<code>SDO_GEOMETRY</code>）抽出・PostGIS変換・空間照合SQL・AI差分クラスタリング診断、1,000+シード3方向差分テスト、ペネトレーションテスト、負荷テスト。</td></tr>
+<tr><th>Track 6: Oracle Spatial Migration &amp; QA Suites</th><td><code>migration/oracle/**</code>, <code>tests/**</code>, <code>quality/**</code></td><td>Oracle 19c Spatial（<code>SDO_GEOMETRY</code>）抽出・<code>pyproj</code> + <code>Shapely</code> PostGIS変換・空間突合SQL・AI差分クラスタリング診断、10,000シード4レーン差分テスト（Lean 4 × Python × SQLite × PostgreSQL 17）、Pytest統合・セキュリティ・空間・Propertyテスト（<code>tests/{security,integration,spatial,property}</code>）、品質ゲートランナー（<code>tests/security/run_quality_gates.py</code>）。</td></tr>
 </tbody></table></div></section>
 
 <section id="h-repo"><h2>03. リポジトリ構造マップ</h2>
 <pre><code>real-estate-market-framework/
 ├── LICENSE                                  # MIT License
 ├── README.md                                # SaaS事業者向け概要・設計＆実装総合インデックス
+├── pyproject.toml                           # Python依存関係・Ruff/Pyright/Pytest/SQLFluff設定
+├── requirements-lock.txt                    # 再現可能な固定バージョンロック
 ├── azure.yaml                               # Azure Developer CLI (azd) 定義
-├── docker-compose.dev.yml                   # ローカルPostGIS / API / Web BFF 開発構成
-├── Dockerfile.api                           # Python GIS API &amp; Worker コンテナ定義
-├── Dockerfile.web                           # Node.js 3-Tier Web UI &amp; BFF コンテナ定義
+├── docker-compose.dev.yml                   # ローカルPostGIS 17 / API / Web BFF 開発構成
+├── Dockerfile.api                           # Python GIS API &amp; Worker コンテナ定義 (非root)
+├── Dockerfile.web                           # Node.js 3-Tier Web UI &amp; BFF コンテナ定義 (非root)
 ├── contracts/                               # 機械可読契約（OpenAPI 3.1 / JSON Schema / SQL / Diff Trace）
-├── docs/                                    # 設計書 v1.2・実装計画書・スタンドアロンデモHTML
-├── formal/                                  # Lean 4 形式仕様・5大定理証明・gis-oracle CLI
-├── db/                                      # HorizonDB + PostGIS マイグレーション・シード・pgTAP
-├── api/                                     # Python 決定論GISエンジン・REST API・core-oracle CLI
-├── jobs/                                    # データ取込・ST_Subdivide・非同期分析ジョブワーカー
-├── routing/                                 # Valhalla / Azure Maps / 合成道路ネットワーク到達圏エンジン
+├── schemas/                                 # Diff Trace出力検証用JSON Schema
+├── docs/                                    # 設計書 v1.2・品質計画書 v2.0・ADR・スタンドアロンデモHTML
+├── formal/                                  # Lean 4 形式仕様（20定理証明）・gis-oracle CLI・TLA+仕様
+├── db/                                      # HorizonDB + PostGIS 17 マイグレーション (001..005)・シード・pgTAP
+├── api/                                     # Python 正規ドメイン・ゼロトラスト認証・PostGISリポジトリ・REST API
+├── jobs/                                    # データ取込・ST_Subdivide・原子的Staging・Lease-Fencedジョブキュー
+├── routing/                                 # NetworkX道路網Dijkstra・GeographicLib測地線・Shapely面積按分エンジン
 ├── fixtures/                                # 基準図形・境界接触・二時点・秘匿メッシュ検証フィクスチャ
-├── web/                                     # 本番・デモ兼用3層Webポータル (control-plane / valuation / catchment) + BFF + E2E
-├── infra/                                   # Bicep (Deployment Stamps [既定] / Shared RLS) + Fabric OneLake + pg_diskann
-├── migration/oracle/                        # Oracle Spatial (SDO_GEOMETRY) 移行パッケージ・空間突合・AI差分診断
-└── tests/                                   # 3方向差分テスト (Lean 4 vs Python vs SQL)・侵入テスト・負荷テスト</code></pre></section>
+├── web/                                     # 本番・デモ兼用3層Webポータル + プロキシ専用BFF + E2E
+├── infra/                                   # Bicep (Deployment Stamps [既定] / Shared RLS) + ARM AST検証 + Fabric + AI
+├── migration/oracle/                        # Oracle Spatial (SDO_GEOMETRY) pyproj/Shapely変換・空間突合・差分診断
+├── quality/                                 # 機械検証リリース証跡 (release-evidence.json)
+└── tests/                                   # 4レーン差分テスト・Pytest (security/integration/spatial/property)</code></pre></section>
 
 <section id="h-waves"><h2>04. Wave別実行工程と品質ゲート</h2>
 <ol>

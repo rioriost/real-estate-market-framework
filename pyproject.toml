@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "real-estate-market-framework"
+version = "1.2.0"
+description = "Multi-Tenant Real Estate Valuation & Retail Catchment GIS SaaS Reference Framework"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+  "psycopg[binary]==3.2.6",
+  "cryptography==44.0.2",
+  "shapely==2.0.7",
+  "pyproj==3.7.1",
+  "geographiclib==2.0",
+  "networkx==3.4.2",
+  "jsonschema==4.23.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==8.3.5",
+  "pytest-cov==6.0.0",
+  "hypothesis==6.130.5",
+  "ruff==0.11.2",
+  "pyright==1.1.398",
+  "bandit==1.8.3",
+  "sqlfluff==3.3.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["api*", "routing*", "jobs*", "migration*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S101", "S311", "S603", "S607", "B008", "E501", "E402"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S310"]
+"api/demo/**" = ["S105", "S106"]
+"api/security/**" = ["S105", "S106"]
+
+[tool.pyright]
+include = ["api", "jobs", "routing", "migration"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+reportMissingModuleSource = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.coverage.run]
+source = ["api", "jobs", "routing", "migration"]
+omit = ["tests/*"]
+
+[tool.sqlfluff.core]
+dialect = "postgres"
+max_line_length = 140
+large_file_skip_byte_limit = 0
+exclude_rules = ["LT01", "LT02", "LT05", "CP01", "CP02", "CP03", "CP05", "AL01", "AL02", "RF04", "AM04", "ST06", "CV06"]

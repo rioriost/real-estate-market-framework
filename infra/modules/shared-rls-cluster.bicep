@@ -43,6 +43,16 @@ resource sharedStorage 'Microsoft.Storage/storageAccounts@2023-01-01' = {
 resource sharedHorizonDb 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview' = {
   name: 'hdb-shared-rls-${resourceToken}'
   location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${managedIdentityId}': {}
+    }
+  }
+  tags: {
+    entraAdminPrincipalId: managedIdentityPrincipalId
+    logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
+  }
   sku: {
     name: 'Standard_D4ds_v5'
     tier: 'GeneralPurpose'

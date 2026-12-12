@@ -72,6 +72,15 @@ resource stampStorage 'Microsoft.Storage/storageAccounts@2023-01-01' = {
 resource stampHorizonDb 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview' = {
   name: 'hdb-stamp-${stampId}-${resourceToken}'
   location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${managedIdentityId}': {}
+    }
+  }
+  tags: {
+    entraAdminPrincipalId: managedIdentityPrincipalId
+  }
   sku: {
     name: 'Standard_D8ds_v5'
     tier: 'GeneralPurpose'
