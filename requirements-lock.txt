@@ -6,7 +6,7 @@ chardet==7.7.0
 click==8.5.1
 colorama==0.4.6
 coverage==7.18.0
-cryptography==44.0.2
+cryptography==51.0.1
 diff_cover==12.0.0
 geographiclib==2.0
 hypothesis==6.130.5
@@ -30,8 +30,8 @@ pycparser==3.12
 Pygments==2.21.0
 pyproj==3.7.1
 pyright==1.1.398
-pytest==8.3.5
-pytest-cov==6.0.0
+pytest==9.2.0
+pytest-cov==7.1.0
 PyYAML==6.0.4
 referencing==0.37.0
 regex==2026.12.2
@@ -40,7 +40,7 @@ rpds-py==2026.9.1
 ruff==0.11.2
 shapely==2.0.7
 sortedcontainers==2.4.0
-sqlfluff==3.3.1
+sqlfluff==4.6.0
 stevedore==5.10.0
 tblib==3.2.2
 tqdm==4.70.1

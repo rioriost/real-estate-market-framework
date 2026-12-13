@@ -57,18 +57,20 @@ jobs:
       postgis:
         image: postgis/postgis:17-3.5
         env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: gis_ci_password
-          POSTGRES_DB: gis_test
+          POSTGRES_USER: gis_admin
+          POSTGRES_PASSWORD: gis_dev_password
+          POSTGRES_DB: real_estate_gis
         ports:
           - 15432:5432
         options: >-
-          --health-cmd="pg_isready -U postgres -d gis_test"
+          --health-cmd="pg_isready -U gis_admin -d real_estate_gis"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
     env:
-      DATABASE_URL: "postgresql://postgres:gis_ci_password@127.0.0.1:15432/gis_test?gssencmode=disable"
+      DATABASE_URL: "postgresql://gis_admin:gis_dev_password@127.0.0.1:15432/real_estate_gis?gssencmode=disable"
+      GIS_ADMIN_DATABASE_URL: "postgresql://gis_admin:gis_dev_password@127.0.0.1:15432/real_estate_gis?gssencmode=disable"
+      GIS_TEST_DATABASE_URL: "postgresql://gis_app_user:gis_app_password@127.0.0.1:15432/real_estate_gis?gssencmode=disable"
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python 3.12
@@ -88,12 +90,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-lock.txt
-      - name: Apply PostgreSQL 17 + PostGIS migrations (001..005)
+      - name: Apply PostgreSQL 17 + PostGIS migrations (001..005) and synthetic seed
         run: |
           python3 -c "
           import glob, psycopg
           with psycopg.connect('$DATABASE_URL', autocommit=True) as conn:
-              for path in sorted(glob.glob('db/migrations/*.sql')):
+              for path in sorted(glob.glob('db/migrations/*.sql')) + ['db/seed/seed_synthetic_tokyo.sql']:
                   with open(path, 'r', encoding='utf-8') as f:
                       conn.execute(f.read())
           "
@@ -108,4 +110,5 @@ jobs:
           node web/e2e/run_e2e_tests.mjs
       - name: Run Full Quality Gates & Emit Release Evidence
         run: |
+          az bicep install
           python3 tests/security/run_quality_gates.py --seeds 1000 --output quality/release-evidence.json

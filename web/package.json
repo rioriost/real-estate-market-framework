@@ -11,8 +11,8 @@
     "lint": "eslint bff e2e"
   },
   "devDependencies": {
-    "@eslint/js": "9.23.0",
-    "eslint": "9.23.0",
+    "@eslint/js": "9.39.5",
+    "eslint": "9.39.5",
     "globals": "16.0.0",
     "jscpd": "4.0.5"
   }
