@@ -17,6 +17,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(WEB_ROOT, "..");
 const DOCS_ROOT = path.resolve(REPO_ROOT, "docs");
+const MAX_BODY_BYTES = 1024 * 1024;
+class BodyTooLargeError extends Error {}
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -32,6 +34,7 @@ function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
+    "Cache-Control": "no-store",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers":
@@ -43,8 +46,20 @@ function sendJson(res, statusCode, data) {
 function readRawBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+    let bytes = 0;
+    req.on("data", (chunk) => {
+      if (bytes > MAX_BODY_BYTES) return;
+      bytes += chunk.length;
+      if (bytes > MAX_BODY_BYTES) {
+        chunks.length = 0;
+        reject(new BodyTooLargeError());
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.on("end", () => {
+      if (bytes <= MAX_BODY_BYTES) resolve(Buffer.concat(chunks, bytes));
+    });
     req.on("error", reject);
   });
 }
@@ -54,6 +69,7 @@ function isApiPath(pathname) {
     pathname === "/healthz" ||
     pathname === "/readyz" ||
     pathname.startsWith("/cp/v1/") ||
+    pathname.startsWith("/control-plane/v1/") ||
     pathname.startsWith("/v1/")
   );
 }
@@ -110,10 +126,25 @@ export function createBffServer(options = {}) {
         }
 
         const upstreamRes = await fetch(targetUrl, fetchInit);
+        const contentType = upstreamRes.headers.get("content-type");
+        if (contentType === "application/vnd.mapbox-vector-tile") {
+          const bytes = Buffer.from(await upstreamRes.arrayBuffer());
+          res.writeHead(upstreamRes.status, {
+            "Content-Type": contentType,
+            "Content-Length": bytes.length,
+            "Cache-Control": "private, no-store",
+          });
+          res.end(bytes);
+          return;
+        }
         const bodyText = await upstreamRes.text();
         sendJson(res, upstreamRes.status, bodyText);
         return;
       } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          sendJson(res, 413, { error: "PAYLOAD_TOO_LARGE" });
+          return;
+        }
         sendJson(res, 502, {
           error: "UPSTREAM_UNAVAILABLE",
           message: err instanceof Error ? err.message : String(err),

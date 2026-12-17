@@ -100,6 +100,8 @@ BEGIN
     );
 
     -- Attempt to spoof created_by in run_review must fail
+    SET LOCAL app.current_actor_id = 'analyst-tanaka';
+    SET LOCAL app.current_actor_role = 'LICENSED_APPRAISER';
     BEGIN
         INSERT INTO gis_core.run_review (
             tenant_id, review_id, run_id, created_by, reviewer_id, decision, comment, ledger_receipt_id
@@ -109,10 +111,11 @@ BEGIN
         RAISE EXCEPTION 'REVIEW_SPOOF_ALLOWED: Spoofed created_by was accepted!';
     EXCEPTION
         WHEN raise_exception THEN
-            NULL;
+            IF SQLERRM NOT LIKE 'REVIEW_CREATOR_MISMATCH:%' THEN RAISE; END IF;
     END;
 
     -- Valid approval by distinct appraiser-sato
+    SET LOCAL app.current_actor_id = 'appraiser-sato';
     INSERT INTO gis_core.run_review (
         tenant_id, review_id, run_id, created_by, reviewer_id, decision, comment, ledger_receipt_id
     ) VALUES (
@@ -125,59 +128,31 @@ BEGIN
         RAISE EXCEPTION 'IMMUTABLE_RUN_MUTATED: Approved run was updated!';
     EXCEPTION
         WHEN raise_exception THEN
-            NULL;
+            IF SQLERRM NOT LIKE 'IMMUTABLE_RUN_VIOLATION:%' THEN RAISE; END IF;
     END;
 END
 $$;
 
--- 6. Verify PII Real Decryption, Privacy Officer Shredding & Post-Shred 410 Failure (GIS-03, GIS-13)
+-- 6. PII keys/legacy decryption must not exist in PostGIS. Round-trip and DB-restore
+-- behavior are tested with the external key volume in tests/integration.
 DO $$
-DECLARE
-    v_decrypted JSONB;
-    v_shredded  BOOLEAN;
-    v_noop      BOOLEAN;
 BEGIN
-    SET LOCAL app.current_actor_id = 'appraiser-sato';
-    SET LOCAL app.current_actor_role = 'LICENSED_APPRAISER';
-
-    v_decrypted := owner_pii.decrypt_parcel_pii(
-        'tenant-mitsui-stamp', 'parcel-p-001', 'appraiser-sato', 'LICENSED_APPRAISER', '公図地番照合のため', 'acl-pii-test001'
-    );
-    IF (v_decrypted->>'lot_number_cleartext') <> '東京都千代田区一番町 12番4号' THEN
-        RAISE EXCEPTION 'PII_DECRYPT_MISMATCH: Unexpected cleartext %', v_decrypted;
+    IF to_regclass('owner_pii.parcel_encryption_key') IS NOT NULL
+       OR to_regprocedure('owner_pii.decrypt_parcel_pii(text,text,text,text,text,text)') IS NOT NULL THEN
+        RAISE EXCEPTION 'LEGACY_PII_STORAGE_PRESENT';
     END IF;
-
-    -- Non-PRIVACY_OFFICER cannot shred
-    BEGIN
-        PERFORM owner_pii.crypto_shred_parcel_pii('tenant-mitsui-stamp', 'parcel-p-001', 'appraiser-sato', '不正消去試行', 'acl-shred-deny');
-        RAISE EXCEPTION 'UNAUTHORIZED_SHRED_ALLOWED: Appraiser was allowed to shred PII!';
-    EXCEPTION
-        WHEN raise_exception THEN
-            NULL;
-    END;
-
-    -- PRIVACY_OFFICER shreds parcel-p-001
-    SET LOCAL app.current_actor_id = 'dpo-yamamoto';
-    SET LOCAL app.current_actor_role = 'PRIVACY_OFFICER';
-    v_shredded := owner_pii.crypto_shred_parcel_pii('tenant-mitsui-stamp', 'parcel-p-001', 'dpo-yamamoto', '個人情報削除請求に基づく消去', 'acl-shred-ok01');
-    IF v_shredded IS DISTINCT FROM TRUE THEN
-        RAISE EXCEPTION 'PII_SHRED_FAILED: Expected TRUE on first shred, got %', v_shredded;
+    IF NOT EXISTS (
+        SELECT 1 FROM gis_core.publish_k_anonymous_sales_stats('rel-2026-q4', '13101')
+        WHERE is_suppressed AND sample_count IS NULL AND avg_unit_man_yen IS NULL
+    ) OR EXISTS (
+        SELECT 1 FROM gis_core.publish_k_anonymous_sales_stats('rel-2026-q4', '13101')
+        WHERE NOT is_suppressed OR sample_count IS NOT NULL OR avg_unit_man_yen IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'INVALID_SUPPRESSED_STATS';
     END IF;
-
-    -- Second shred on already shredded parcel returns FALSE (accurate ROW_COUNT check before INSERT)
-    v_noop := owner_pii.crypto_shred_parcel_pii('tenant-mitsui-stamp', 'parcel-p-001', 'dpo-yamamoto', '再消去試行', 'acl-shred-noop');
-    IF v_noop IS DISTINCT FROM FALSE THEN
-        RAISE EXCEPTION 'PII_SHRED_ROWCOUNT_BUG: Expected FALSE on already-shredded parcel, got %', v_noop;
+    IF NOT gis_core.verify_fabric_publication_no_pii() THEN
+        RAISE EXCEPTION 'FABRIC_PUBLICATION_OUTSIDE_ALLOWLIST';
     END IF;
-
-    -- Decryption after shred must fail
-    BEGIN
-        PERFORM owner_pii.decrypt_parcel_pii('tenant-mitsui-stamp', 'parcel-p-001', 'dpo-yamamoto', 'PRIVACY_OFFICER', '消去後の復号確認', 'acl-pii-fail');
-        RAISE EXCEPTION 'POST_SHRED_DECRYPT_ALLOWED: Decrypted shredded parcel!';
-    EXCEPTION
-        WHEN raise_exception THEN
-            NULL;
-    END;
 END
 $$;
 

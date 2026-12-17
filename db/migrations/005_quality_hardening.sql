@@ -18,10 +18,6 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gis_app_role') THEN
         CREATE ROLE gis_app_role NOLOGIN NOBYPASSRLS;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gis_app_user') THEN
-        CREATE ROLE gis_app_user LOGIN PASSWORD 'gis_app_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-        GRANT gis_app_role TO gis_app_user;
-    END IF;
 END
 $$;
 

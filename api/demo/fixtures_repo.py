@@ -390,12 +390,6 @@ class DemoFixturesRepository:
         dek = self.dek_store.get(parcel_pseudo_id)
         cleartext = decrypt_demo_pii_entry(vault_entry, dek)
 
-        receipt = (
-            "acl-pii-"
-            + hashlib.sha256(
-                f"{tenant_id}:{parcel_pseudo_id}:{access_reason}:{len(self.pii_audit_logs)}".encode()
-            ).hexdigest()[:12]
-        )
         audit_entry = {
             "audit_id": f"aud-{len(self.pii_audit_logs) + 1:03d}",
             "tenant_id": tenant_id,
@@ -403,7 +397,7 @@ class DemoFixturesRepository:
             "actor_id": actor_id,
             "actor_role": actor_role,
             "access_reason": access_reason,
-            "ledger_receipt_id": receipt,
+            "ledger_receipt_id": None,
             "accessed_at": datetime.now(UTC).isoformat(),
         }
         self.pii_audit_logs.append(audit_entry)
@@ -412,7 +406,9 @@ class DemoFixturesRepository:
             "lot_number_cleartext": cleartext["lot_number_cleartext"],
             "owner_name_cleartext": cleartext["owner_name_cleartext"],
             "key_vault_kid": vault_entry["key_vault_kid"],
-            "ledger_receipt_id": receipt,
+            "audit_id": audit_entry["audit_id"],
+            "audit_backend": "demo_memory",
+            "ledger_receipt_id": None,
         }
 
     def shred_parcel_pii(
@@ -434,28 +430,25 @@ class DemoFixturesRepository:
         self.dek_store[parcel_pseudo_id] = None
         self.shredded_tenant_parcels.add(f"{tenant_id}:{parcel_pseudo_id}")
 
-        receipt = (
-            "acl-shred-"
-            + hashlib.sha256(
-                f"{tenant_id}:{parcel_pseudo_id}:{reason}:{len(self.pii_audit_logs)}".encode()
-            ).hexdigest()[:12]
-        )
+        audit_id = f"shred-{len(self.pii_audit_logs) + 1:03d}"
         self.pii_audit_logs.append(
             {
-                "audit_id": f"shred-{len(self.pii_audit_logs) + 1:03d}",
+                "audit_id": audit_id,
                 "tenant_id": tenant_id,
                 "parcel_pseudo_id": parcel_pseudo_id,
                 "actor_id": actor_id,
                 "actor_role": actor_role,
                 "access_reason": f"CRYPTO_SHRED: {reason}",
-                "ledger_receipt_id": receipt,
+                "ledger_receipt_id": None,
                 "accessed_at": datetime.now(UTC).isoformat(),
             }
         )
         return {
             "shredded": True,
             "parcel_pseudo_id": parcel_pseudo_id,
-            "ledger_receipt_id": receipt,
+            "audit_id": audit_id,
+            "audit_backend": "demo_memory",
+            "ledger_receipt_id": None,
         }
 
 

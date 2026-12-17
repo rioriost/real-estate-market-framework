@@ -280,15 +280,14 @@ def compute_catchment_grid(
                     "mesh_code": f"M-{r + 1}-{c + 1}",
                     "row": r,
                     "col": c,
-                    "population": 0 if is_conf else raw_pop,
-                    "raw_population": raw_pop,
+                    "population": None if is_conf else raw_pop,
                     "is_confidential": is_conf,
                     "suppression_symbol": "X" if is_conf else None,
                     "minutes_from_a": round(min_a, 1) if min_a is not None else None,
                     "minutes_from_b": round(min_b, 1) if min_b is not None else None,
                     "weight_a": round(w_a, 4) if interpolation_mode == "areal_polygon" else int(w_a),
                     "weight_b": round(w_b, 4) if interpolation_mode == "areal_polygon" else int(w_b),
-                    "added_pop": contrib_add_b,
+                    "added_pop": None if is_conf else contrib_add_b,
                     "category": category,
                 }
             )

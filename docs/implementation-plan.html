@@ -19,7 +19,7 @@
 <tr><th>Track 3: Python Core, API, Jobs &amp; Routing</th><td><code>api/**</code>, <code>jobs/**</code>, <code>routing/**</code>, <code>fixtures/**</code></td><td>決定論的評価・商圏エンジン（<code>api/engine.py</code>）、FastAPI/HTTPサーバー（<code>api/server.py</code>）、データセット版取込・非同期ワーカー（<code>jobs/</code>）、Valhalla/合成グラフ到達圏アダプタ（<code>routing/</code>）、基準図形（<code>fixtures/</code>）。</td></tr>
 <tr><th>Track 4: 3-Tier Production &amp; Demo Web UI</th><td><code>web/**</code>, <code>docs/real-estate-gis-demo-app.html</code></td><td>本番・デモ兼用BFFサーバー（<code>web/bff/server.mjs</code> &amp; <code>engine.mjs</code>）、①SaaS Control Plane（<code>/control-plane/</code>）、②不動産評価ワークベンチ（<code>/valuation-workbench/</code>）、③商圏分析ワークベンチ（<code>/catchment-workbench/</code>）、E2E検証スイート（<code>web/e2e/run_e2e_tests.mjs</code>）。</td></tr>
 <tr><th>Track 5: Azure IaC, Fabric &amp; AI Guardrails</th><td><code>infra/**</code>, <code>azure.yaml</code></td><td>Bicepによる<code>DEPLOYMENT_STAMP</code>（既定）と<code>SHARED_RLS</code>（選択可）モジュール、<code>pg_diskann</code>根拠検索SQL、Microsoft Fabric OneLake Mirroring＋RLS定義、IaC検証スクリプト。</td></tr>
-<tr><th>Track 6: Oracle Spatial Migration &amp; QA Suites</th><td><code>migration/oracle/**</code>, <code>tests/**</code>, <code>quality/**</code></td><td>Oracle 19c Spatial（<code>SDO_GEOMETRY</code>）抽出・<code>pyproj</code> + <code>Shapely</code> PostGIS変換・空間突合SQL・AI差分クラスタリング診断、10,000シード4レーン差分テスト（Lean 4 × Python × SQLite × PostgreSQL 17）、Pytest統合・セキュリティ・空間・Propertyテスト（<code>tests/{security,integration,spatial,property}</code>）、品質ゲートランナー（<code>tests/security/run_quality_gates.py</code>）。</td></tr>
+<tr><th>Track 6: Oracle Spatial Migration &amp; QA Suites</th><td><code>migration/oracle/**</code>, <code>tests/**</code>, <code>quality/**</code></td><td>Oracle Spatial の幾何・SRID 検証と隔離、10,000シードの3モデル差分（Lean 4 × Python × SQLite）、非所有者の権限で実行する別系統の PostGIS 固定ケース検証と認証付き HTTP ベンチマーク、CI によるコミット別の証跡出力。実クラウドの検証とは区別する。</td></tr>
 </tbody></table></div></section>
 
 <section id="h-repo"><h2>03. リポジトリ構造マップ</h2>
@@ -44,8 +44,8 @@
 ├── web/                                     # 本番・デモ兼用3層Webポータル + プロキシ専用BFF + E2E
 ├── infra/                                   # Bicep (Deployment Stamps [既定] / Shared RLS) + ARM AST検証 + Fabric + AI
 ├── migration/oracle/                        # Oracle Spatial (SDO_GEOMETRY) pyproj/Shapely変換・空間突合・差分診断
-├── quality/                                 # 機械検証リリース証跡 (release-evidence.json)
-└── tests/                                   # 4レーン差分テスト・Pytest (security/integration/spatial/property)</code></pre></section>
+├── quality/                                 # 歴史的ベースライン（現在の証跡は CI 成果物）
+└── tests/ # 3モデル差分・実機 PostGIS・Pytest (security/integration/spatial/property)</code></pre></section>
 
 <section id="h-waves"><h2>04. Wave別実行工程と品質ゲート</h2>
 <ol>

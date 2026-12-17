@@ -13,24 +13,24 @@
 - 設計書: [`docs/real-estate-market-gis-design.html`](docs/real-estate-market-gis-design.html)
 - 品質向上・実装プラン v2.0: [`docs/real-estate-market-framework-quality-plan-v2.html`](docs/real-estate-market-framework-quality-plan-v2.html)
 - アーキテクチャ決定記録 (ADR): [`docs/adr/0001-quality-and-canonical-runtime.md`](docs/adr/0001-quality-and-canonical-runtime.md)
-- 機械検証エビデンス: [`quality/release-evidence.json`](quality/release-evidence.json)
+- 機械検証エビデンス: [GitHub Actions](https://github.com/rioriost/real-estate-market-framework/actions/workflows/ci.yml) の `gis-evidence-<SHA>` 成果物。モデル、実 DB、デモ、クラウドの結果は別に扱います。
 
 | レビュー・品質観点 | 設計・実装内容 | 実装パス |
 | :--- | :--- | :--- |
-| **① ゼロトラスト認証・職務分掌 (SoD)・PII 暗号学的消去 (`GIS-01`〜`03`, `13`)** | `HS256`/`RS256` JWT 署名・Claim (`iss`/`aud`/`exp`/`nbf`/`tid`/`sub`/`roles`) 検証、サーバー側 `analysis_run.created_by` 強制参照による自己承認拒否 (`409 SOD_SELF_APPROVAL_FORBIDDEN`)、`pgcrypto` (`cipher-algo=aes256`) + Python `AES-256-GCM` 実暗号化と鍵破棄による **Crypto-Shredding (`410 PII_CRYPTO_SHREDDED`)**、SHA-256 ハッシュ連鎖による改ざん検知監査ログ | `api/security/principal.py`, `db/migrations/004_pii_and_anonymizer.sql`, `db/migrations/005_quality_hardening.sql`, `api/repositories/postgis_repo.py` |
-| **② テナント分離 (`DEPLOYMENT_STAMP` 既定 / `SHARED_RLS` 選択可, `GIS-05`, `07`)** | テナントごとに専用 HorizonDB・Storage・Key Vault CMK・VNet を展開する **Deployment Stamps (`DEPLOYMENT_STAMP`) をデフォルト**とし、共有 HorizonDB 上で全9テーブルに `FORCE ROW LEVEL SECURITY` + `gis_app_role NOBYPASSRLS` + `dataset_entitlement` ズーム・リージョン境界を強制する **Shared Cluster + RLS (`SHARED_RLS`)** を選択可能 | `infra/main.bicep`, `infra/modules/deployment-stamp.bicep`, `infra/modules/shared-rls-cluster.bicep`, `db/migrations/003_rls_and_entitlements.sql`, `db/migrations/005_quality_hardening.sql` |
-| **③ スケーラビリティ・原子的 Staging・Lease Fencing (`GIS-10`〜`12`)** | Shapely / PostGIS `ST_MakeValid` + 再帰二分割 `ST_Subdivide(geom, 256)`（面積保存検証付き）、`STAGED -> VALIDATED -> PUBLISHED -> ROLLED_BACK` 原子的データセット公開、単調増加 `attempt_token` による **Lease-Fenced 非同期ジョブキュー**（ゾンビワーカー上書き防止） | `db/migrations/002_spatial_partitions_indexes.sql`, `db/migrations/005_quality_hardening.sql`, `jobs/ingest_and_worker.py` |
-| **④ Lean 4 形式証明 (20定理) × TLA+ × 4レーン差分検証 (`GIS-08`, `P6-TLA`)** | **Lean 4 (`v4.15.0`)** により **20定理**（二時間軸未来情報排除、最小事例数未達時保留、商圏人口保存則・包除原理、SoD 自己承認禁止、Fail-Closed テナント・ズーム境界、Crypto-Shredding 価格不変性、Fabric $k \ge 10$ 秘匿ゲート、Lease Fencing、Staging 状態遷移、AI 根拠非改ざん）を `sorry`/`admit`/`axiom` ゼロで機械証明。さらに **TLA+ (`formal/tla/GisWorkflow.tla`)** の全到達状態探索（1,083状態）および **Lean 4 × Python × SQLite × 実機 PostgreSQL 17 / PostGIS 3.7 の4レーン・10,000シード差分テスト**で完全一致を保証 | `formal/GisSpec/State.lean`, `formal/GisSpec/Theorems.lean`, `formal/GisSpec/OracleMain.lean`, `formal/tla/GisWorkflow.tla`, `tests/diff-harness/run_diff_10k.py` |
-| **⑤ Microsoft Fabric 接続性と $k$-匿名化ゲート (`GIS-06`)** | **Microsoft Fabric OneLake Mirroring (Zero-ETL CDC)** においてホワイトリストテーブルのみを公開し（`owner_pii` は完全除外）、`gis_core.publish_k_anonymous_sales_stats` によりサンプル数 $k < 10$ のセルを自動秘匿 (`is_suppressed = TRUE`) | `infra/fabric/onelake-mirroring-rls.sql`, `db/migrations/005_quality_hardening.sql` |
-| **⑥ ガードレール付き AI 省力化・実測地系/道路網空間エンジン (`GIS-09`, `10`, `14`)** | NetworkX `single_source_dijkstra_path_length` による道路網最短経路、GeographicLib `WGS84` 測地線距離、Shapely ポリゴン交差面積按分 (`areal_interpolation`)、`pyproj` `EPSG:6668 -> EPSG:4326` 変換。AI は採用・除外証跡テーブルの数値・ID のみを引用する **Grounded Narrative Validator** と型付き JSON DSL 変換（SQL 注入拒否）に限定 | `routing/isochrone_engine.py`, `api/domain/valuation.py`, `migration/oracle/extract_sdo_to_postgis.py`, `infra/ai/005_ai_diskann.sql` |
+| **① 認証・職務分掌・PII** | 本番は署名検証済み RS256 JWT 必須。審査者と起案者の分離、役割とテナントを検証。PII は AES-256-GCM で暗号化し、区画ごとの鍵を DB の外に保持。監査の保存先は PostgreSQL で、Confidential Ledger の受領証は発行しません。 | `api/security/`, `db/migrations/006_release_safety.sql` |
+| **② テナント分離** | 非所有者の DB ロール、`FORCE ROW LEVEL SECURITY`、版・地域・ズーム・出力の利用権限。管理 API はカタログ登録のみ行い、Bicep 資源はデプロイしません。 | `db/migrations/`, `infra/main.bicep` |
+| **③ 取込・公開** | `PostGISDatasetStaging` は道路・人口メッシュをトランザクションで検証して保存し、テナント別の現行版を切り替えます。以前の版への一段階ロールバックが可能。利用権限は版ごとに別途付与します。 | `jobs/ingest_and_worker.py`, `db/migrations/007_gis_runtime.sql` |
+| **④ モデルと実機の検証** | Lean 4 の20定理、公式 TLC の有限モデル（7,980個の異なる状態、3不変条件）、Lean 4 × Python × SQLite の10,000シード比較。PostGIS は別に非所有者の DB ロールによる API・SQL 固定ケースで検証し、モデル比較のレーンには含めません。 | `formal/`, `tests/diff-harness/`, `tests/integration/`, `db/tests/` |
+| **⑤ Fabric 公開制限** | 公開対象は集計スナップショットだけです。固定グリッドで `k < 10` の件数・価格を秘匿します。スナップショットへの本番投入処理と OneLake 接続は未実装・未検証です。旧設定で複製済みの生データは別途削除確認が必要です。 | `infra/fabric/onelake-mirroring-rls.sql`, `db/migrations/006_release_safety.sql` |
+| **⑥ GIS 実行・移行** | 評価はテナントの対象地、商圏は実データの道路とメッシュを使用します。商圏の結果は既知人口のみで、東京向け EPSG:6677 と道路から50 mのバッファを使用します。Oracle 取込は SRID や WKT が欠落・不正な地物を隔離します。 | `api/domain/`, `api/repositories/postgis_repo.py`, `migration/oracle/` |
 
 ---
 
-## 2. 本番・デモ兼用 3層 Web UI（単一正規バックエンド統合済み `GIS-04`）
+## 2. デモ Web UI と PostGIS API
 
 Web BFF (`web/bff/server.mjs`) は重複した JS 計算ロジックを持たず、すべての API リクエストを単一の Python 正規ランタイム (`api/server.py`) にプロキシします。
 
-- **統合デモ & 本番 WebUI (単一HTML)**: `docs/real-estate-gis-demo-app.html`
+- **オフライン統合デモ (単一HTML)**: `docs/real-estate-gis-demo-app.html`
 - **3層ポータルランチャー**: `http://localhost:3000/` (`web/index.html`)
   - **Tier 1: SaaS Control Plane** (`/control-plane/`) — `DEPLOYMENT_STAMP`（既定）/ `SHARED_RLS`（選択可）プロビジョニング、Fabric OneLake 状態、PII Crypto-Shredding
   - **Tier 2: 不動産評価・鑑定レビュー Workbench** (`/valuation-workbench/`) — 二時間軸 (`as_of` / `known_at`) シミュレーション、事例A〜Eの採用・除外証跡、PII 監査付き復号、職務分掌 (SoD) 承認、AI 根拠説明
@@ -39,12 +39,16 @@ Web BFF (`web/bff/server.mjs`) は重複した JS 計算ロジックを持たず
 ### 起動方法
 
 ```bash
-# BFF & 3層 Web UI サーバーの起動 (http://localhost:3000)
-node web/bff/server.mjs 3000
+# デモ BFF・Web UI (http://localhost:3000)
+DEMO_MODE=true node web/bff/server.mjs 3000
 
-# Python 正規バックエンド API サーバーの起動 (http://localhost:8080)
-.venv/bin/python api/server.py 8080
+# デモ API 単体 (http://localhost:8080)
+DEMO_MODE=true .venv/bin/python -m api.server 8080
 ```
+
+PostGIS API は [GIS](contracts/openapi-gis-v1.yaml)・[管理](contracts/openapi-cp-v1.yaml)契約に従います。組み込み UI はデモ用です。本番起動には `APP_ENV=production`、`DATABASE_URL`（テーブル非所有者で `gis_app_role` を継承する専用ログイン）、`GIS_JWT_ISSUER`、`GIS_JWT_AUDIENCE`、`GIS_JWT_RS256_PUBLIC_KEY`（PEM）が必要です。BFF を使用する際は `GIS_API_UPSTREAM_URL` に起動済み API を指定します。登録・ステージングには別途 `gis_platform_admin_role` の専用ログインを用意し、登録 API にだけ `GIS_PLATFORM_DATABASE_URL` を渡します。
+
+**本番リリースは保留。** PII のファイル鍵方式を使用する場合、`GIS_PII_KEY_DIRECTORY` はプロセス専用の権限 `0700` の絶対パスにし、DB のバックアップ・レプリケーション・ボリュームのスナップショットから除外してください。既存環境の更新前に旧 API と生データのミラーを停止してください。旧 DB 内鍵が残る場合、移行は停止します。旧バックアップの破棄と信頼できる原本からの再取込、管理鍵と Ledger 連携、実 Azure/Fabric の検証はリリース前に別途必要です。
 
 ---
 
@@ -63,21 +67,23 @@ cd formal && lake build && ! grep -rnw -E "sorry|admit|axiom" GisSpec/ && cd ..
 # 3. Azure Bicep -> ARM JSON AST コンパイル & セキュリティ不変条件検証
 .venv/bin/python infra/validate_infra.py
 
-# 4. Pytest 単体・セキュリティ・空間・Property・実機 PostGIS 17 統合テスト (Branch Coverage >= 85%)
-DATABASE_URL="postgresql://gis_admin:gis_dev_password@127.0.0.1:15432/real_estate_gis?gssencmode=disable" \
-  .venv/bin/pytest --cov=api --cov=jobs --cov=routing --cov=migration --cov-branch --cov-fail-under=85
+# 4. 廃棄可能な PostGIS に全移行・合成シード・infra/fabric/onelake-mirroring-rls.sql を適用
+# GIS_ADMIN_DATABASE_URL、GIS_TEST_DATABASE_URL、GIS_TEST_PLATFORM_DATABASE_URL、
+# GIS_TEST_ISOLATED=1 を設定してから実行
+psql "$GIS_TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f db/tests/01_pgtap_gis_rls.sql
+.venv/bin/pytest --cov=api --cov=jobs --cov=routing --cov=migration --cov-branch --cov-fail-under=85
 
-# 5. Lean 4 × Python × SQLite × PostgreSQL 17 4レーン差分テスト (10,000 シード)
-DATABASE_URL="postgresql://gis_admin:gis_dev_password@127.0.0.1:15432/real_estate_gis?gssencmode=disable" \
-  .venv/bin/python tests/diff-harness/run_diff_10k.py --seeds 10000
+# 5. Lean 4 × Python × SQLite のモデル差分 (10,000 シード)
+.venv/bin/python tests/diff-harness/run_diff_10k.py --seeds 10000
 
 # 6. 3層 Web UI & BFF E2E コントラクトテスト
 node web/e2e/run_e2e_tests.mjs
 
-# 7. 全品質ゲート一括実行 & リリース証跡 JSON 生成 (quality/release-evidence.json)
-DATABASE_URL="postgresql://gis_admin:gis_dev_password@127.0.0.1:15432/real_estate_gis?gssencmode=disable" \
-  .venv/bin/python tests/security/run_quality_gates.py --seeds 1000 --output quality/release-evidence.json
+# 7. 検証済み TLC v1.8.0 の JAR を TLA_TOOLS_JAR に指定して証跡 JSON を生成
+.venv/bin/python tests/security/run_quality_gates.py --output /tmp/gis-release-evidence.json
 ```
+
+性能測定はデモではなく、合成データの PostGIS と認証済み評価 API を使用します。廃棄可能な DB のアプリ用 DSN を `DATABASE_URL` に指定し、`GIS_TEST_ISOLATED=1` とテスト専用の `GIS_JWT_HS256_SECRET`（32バイト以上）を設定して `PYTHONPATH=. .venv/bin/python tests/integration/benchmark_postgis_http.py --environment <測定環境の識別子>` を実行します。20件のウォームアップ後に200件を並列度8で再実行し、p95・成功件数/秒・エラー率を記録します。同一条件の JSON を `--baseline` に指定すると p95 が10%超悪化した場合に要レビューとして終了します。初回測定は比較基準であり、本番容量や実データでの推定精度を保証しません。
 
 ---
 

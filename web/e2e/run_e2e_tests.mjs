@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * End-to-End Verification Suite for the 3-Tier Production & Demo Web UI and BFF APIs.
+ * End-to-end verification suite for the demo Web UI and BFF APIs.
  * Tests:
  * 1. Health & Default Isolation Mode (`DEPLOYMENT_STAMP` default, `SHARED_RLS` selectable)
  * 2. Control Plane Tenant Provisioning for both `DEPLOYMENT_STAMP` and `SHARED_RLS`
  * 3. Fail-Closed Tenant Context Gate (`403 TENANT_CONTEXT_MISSING` when `X-Tenant-Id` is omitted)
  * 4. Valuation Workbench: Canonical case (`2,992.5 万円`, adopted `['A', 'B', 'C']`) & Bitemporal Case E switch (`known_at = 2026-10-20`)
  * 5. Catchment Workbench: 5m / 10m / 15m canonical numbers & conservation law (`Union == A + Added_B`)
- * 6. Appraisal Review Separation-of-Duties (`409` on self-approval, `200` on distinct reviewer with Ledger receipt)
+ * 6. Appraisal Review Separation-of-Duties (`409` on self-approval, `200` on distinct reviewer with demo audit)
  * 7. PII Vault Decryption (`403` on non-appraiser, `200` on licensed appraiser, `410` after Crypto-Shredding while Valuation Run price remains intact)
  * 8. Static HTML rendering of `/`, `/control-plane/`, `/valuation-workbench/`, `/catchment-workbench/`, and `/docs/real-estate-gis-demo-app.html`
  */
@@ -16,6 +16,11 @@ import assert from "node:assert/strict";
 import { createBffServer } from "../bff/server.mjs";
 
 async function runTests() {
+  process.env.STORAGE_MODE = "demo";
+  process.env.APP_ENV = "demo";
+  delete process.env.GIS_API_UPSTREAM_URL;
+  delete process.env.API_UPSTREAM_URL;
+  delete process.env.GIS_API_URL;
   const server = createBffServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
@@ -64,6 +69,12 @@ async function runTests() {
       body: JSON.stringify({ tenant_id: "" }),
     });
     assert.equal(missingTenantRes.status, 403);
+    const oversized = await fetch(`${baseUrl}/v1/valuations/runs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ padding: "x".repeat(1024 * 1024) }),
+    });
+    assert.equal(oversized.status, 413);
 
     // 4. Canonical Valuation Run (2,992.5 万円, A/B/C adopted, D/E excluded)
     const valRes = await fetch(`${baseUrl}/v1/valuations/runs`, {
@@ -77,6 +88,7 @@ async function runTests() {
       }),
     });
     assert.equal(valRes.status, 200);
+    assert.equal(valRes.headers.get("cache-control"), "no-store");
     const val = await valRes.json();
     assert.equal(val.status, "completed");
     assert.deepEqual(val.adopted_ids, ["A", "B", "C"]);
@@ -160,7 +172,8 @@ async function runTests() {
     });
     assert.equal(sodOkRes.status, 200);
     const sodOk = await sodOkRes.json();
-    assert.ok(sodOk.ledger_receipt_id.startsWith("acl-tx-"));
+    assert.equal(sodOk.audit_backend, "demo_memory");
+    assert.equal(sodOk.ledger_receipt_id, null);
 
     // Duplicate approval must be rejected by server-side immutability guard
     const dupReviewRes = await fetch(`${baseUrl}/v1/runs/${val.run_id}/reviews`, {

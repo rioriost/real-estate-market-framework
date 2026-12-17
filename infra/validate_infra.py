@@ -178,8 +178,9 @@ def validate_sql_governance(fabric_sql: str, ai_sql: str) -> None:
         raise ValueError("SQL_AST_INVALID: missing publication pub_fabric_onelake_gis in executable SQL")
     if "verify_fabric_publication_no_pii" not in clean_fabric:
         raise ValueError("SQL_AST_INVALID: missing verify_fabric_publication_no_pii guard in executable SQL")
-    if re.search(r"FOR\s+TABLE[^;]*owner_pii\.", clean_fabric, flags=re.IGNORECASE | re.DOTALL):
-        raise ValueError("SQL_AST_INVALID: owner_pii table leaked into CREATE PUBLICATION")
+    tables = re.findall(r"(?:FOR|SET)\s+TABLE\s+([^;]+)", clean_fabric, flags=re.IGNORECASE)
+    if not tables or any(table.strip() != "gis_core.fabric_sales_snapshot" for table in tables):
+        raise ValueError("SQL_AST_INVALID: Fabric publication must contain only the suppressed sales snapshot")
 
     if "s.tx_end_date <= p_as_of" not in clean_ai:
         raise ValueError("SQL_AST_INVALID: missing bitemporal tx_end_date <= p_as_of guard in executable AI SQL")

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/rioriost/real-estate-market-framework/contracts/diff-trace-protocol.json",
   "title": "GisDifferentialTraceProtocol",
-  "description": "Protocol for Differential Testing across (1) Lean 4 executable oracle (gis-oracle), (2) Python core engine (api/engine.py), (3) SQLite relational model, and (4) PostgreSQL 17 / PostGIS 3.7 engine.",
+  "description": "Model-only differential trace for the Lean 4 oracle, Python model, and SQLite. Live PostGIS acceptance is tracked separately.",
   "type": "object",
   "required": [
     "seed",

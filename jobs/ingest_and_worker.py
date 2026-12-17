@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -229,6 +229,116 @@ class DatasetStagingManager:
         }
         self.releases[release_id] = manifest
         return manifest
+
+
+class PostGISDatasetStaging:
+    """Validate and stage road or census geometry before activating a tenant's release."""
+
+    def __init__(self, dsn: str) -> None:
+        self.dsn = dsn
+
+    def stage(
+        self, tenant: str, release: str, kind: str, features: list[dict[str, Any]], *,
+        source: str, license_summary: str, valid_from: date, published_at: date,
+    ) -> str:
+        if kind not in {"road_graph", "estat_mesh"} or not features or not source or not license_summary:
+            raise ValueError("DATASET_MANIFEST_INVALID")
+        if any(not isinstance(item.get("id"), str) or not item["id"] for item in features):
+            raise ValueError("DATASET_FEATURE_ID_REQUIRED")
+        ordered = sorted(features, key=lambda item: item["id"])
+        digest = hashlib.sha256(canonical_json_bytes(ordered)).hexdigest()
+        with psycopg.connect(self.dsn) as conn:
+            inserted = conn.execute(
+                """
+                INSERT INTO gis_core.dataset_release (release_id, dataset_kind, source_provider, srid, raw_sha256,
+                                                        is_frozen, valid_from, published_at, license_summary)
+                VALUES (%s, %s, %s, 4326, %s, FALSE, %s, %s, %s)
+                ON CONFLICT DO NOTHING RETURNING release_id
+                """,
+                (release, kind, source, digest, valid_from, published_at, license_summary),
+            ).fetchone()
+            if not inserted:
+                existing = conn.execute(
+                    """
+                    SELECT r.raw_sha256, r.dataset_kind, r.source_provider, r.license_summary, r.valid_from, r.published_at
+                      FROM gis_core.dataset_release r JOIN gis_core.dataset_stage s USING (release_id)
+                     WHERE r.release_id = %s AND s.tenant_id = %s
+                    """, (release, tenant),
+                ).fetchone()
+                if existing != (digest, kind, source, license_summary, valid_from, published_at):
+                    raise ValueError("DATASET_RELEASE_CONFLICT")
+                return digest
+            for feature in ordered:
+                if not isinstance(feature.get("wkt"), str) or not isinstance(feature.get("region_code"), str) or not feature["region_code"]:
+                    raise ValueError("DATASET_FEATURE_GEOMETRY_AND_REGION_REQUIRED")
+                normalized, error = inspect_and_subdivide_feature(feature)
+                if error or normalized is None:
+                    raise ValueError(f"DATASET_FEATURE_INVALID: {error}")
+                if kind == "road_graph":
+                    conn.execute(
+                        """
+                        INSERT INTO gis_core.road_edge (release_id, edge_id, region_code, from_node, to_node,
+                                                        travel_minutes, bidirectional, is_bridge, geom)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, ST_GeomFromText(%s, 4326))
+                        """,
+                        (release, feature["id"], feature["region_code"], feature["from_node"], feature["to_node"],
+                         feature["travel_minutes"], feature.get("bidirectional", True),
+                         feature.get("is_bridge", False), normalized["wkt"]),
+                    )
+                else:
+                    confidential = bool(feature.get("is_confidential"))
+                    conn.execute(
+                        """
+                        INSERT INTO gis_core.mesh_stat (release_id, mesh_code, region_code, grid_row, grid_col,
+                                                        population, is_confidential, suppression_symbol, geom)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, ST_GeomFromText(%s, 4326))
+                        """,
+                        (release, feature["id"], feature["region_code"], feature["grid_row"], feature["grid_col"],
+                         0 if confidential else feature["population"], confidential, "X" if confidential else None,
+                         normalized["wkt"]),
+                    )
+            conn.execute("INSERT INTO gis_core.dataset_stage VALUES (%s, %s)", (release, tenant))
+        return digest
+
+    def publish(self, tenant: str, release: str) -> str:
+        with psycopg.connect(self.dsn) as conn:
+            row = conn.execute(
+                """
+                SELECT r.dataset_kind, r.is_frozen FROM gis_core.dataset_release r
+                  JOIN gis_core.dataset_stage s USING (release_id)
+                 WHERE r.release_id = %s AND s.tenant_id = %s FOR UPDATE OF r
+                """,
+                (release, tenant),
+            ).fetchone()
+            if row is None:
+                raise LookupError("VALIDATED_DATASET_NOT_FOUND")
+            kind, frozen = row
+            if not frozen:
+                conn.execute("UPDATE gis_core.dataset_release SET is_frozen = TRUE WHERE release_id = %s", (release,))
+            conn.execute(
+                """
+                INSERT INTO gis_core.dataset_publication (tenant_id, dataset_kind, current_release)
+                VALUES (%s, %s, %s) ON CONFLICT (tenant_id, dataset_kind) DO UPDATE
+                   SET previous_release = gis_core.dataset_publication.current_release,
+                       current_release = EXCLUDED.current_release
+                 WHERE gis_core.dataset_publication.current_release <> EXCLUDED.current_release
+                """, (tenant, kind, release),
+            )
+        return release
+
+    def rollback(self, tenant: str, kind: str, expected_current: str) -> str:
+        with psycopg.connect(self.dsn) as conn:
+            row = conn.execute(
+                """
+                UPDATE gis_core.dataset_publication
+                   SET current_release = previous_release, previous_release = NULL
+                 WHERE tenant_id = %s AND dataset_kind = %s AND current_release = %s AND previous_release IS NOT NULL
+                RETURNING current_release
+                """, (tenant, kind, expected_current),
+            ).fetchone()
+            if row is None:
+                raise LookupError("ROLLBACK_TARGET_NOT_FOUND")
+            return str(row[0])
 
 
 def _normalize_pg_dsn(dsn: str | None) -> str | None:

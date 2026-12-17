@@ -114,10 +114,10 @@ CREATE TABLE IF NOT EXISTS gis_core.mesh_contribution (
     tenant_id           TEXT NOT NULL,
     run_id              TEXT NOT NULL,
     mesh_code           TEXT NOT NULL,
-    population          INTEGER NOT NULL,
+    population          INTEGER,
     weight_a            NUMERIC(6, 4) NOT NULL CHECK (weight_a BETWEEN 0 AND 1),
     weight_b            NUMERIC(6, 4) NOT NULL CHECK (weight_b BETWEEN 0 AND 1),
-    added_pop           INTEGER NOT NULL CHECK (added_pop >= 0),
+    added_pop           INTEGER CHECK (added_pop >= 0),
     category            TEXT NOT NULL CHECK (category IN ('A_ONLY', 'B_ONLY', 'OVERLAP', 'OUTSIDE', 'CONFIDENTIAL')),
     PRIMARY KEY (tenant_id, run_id, mesh_code),
     FOREIGN KEY (tenant_id, run_id) REFERENCES gis_core.analysis_run(tenant_id, run_id)
@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS gis_core.run_review (
     reviewer_id         TEXT NOT NULL CHECK (reviewer_id <> created_by),
     decision            TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
     comment             TEXT NOT NULL,
-    ledger_receipt_id   TEXT NOT NULL,
+    ledger_receipt_id   TEXT,
     reviewed_at         TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, review_id),
     FOREIGN KEY (tenant_id, run_id) REFERENCES gis_core.analysis_run(tenant_id, run_id)

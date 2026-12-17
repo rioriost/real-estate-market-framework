@@ -1,162 +1,188 @@
 openapi: 3.1.0
 info:
-  title: Real Estate Market GIS — Valuation & Catchment Data Plane API
-  version: 1.2.0
+  title: Real Estate Market GIS Data Plane API
+  version: 1.3.0
   description: >
-    Data Plane API for land valuation (comparable sales selection & unit-price adjustment),
-    trade-area catchment analysis (isochrone inclusion-exclusion population deduplication),
-    MVT vector tile serving, Separation-of-Duties (SoD) appraisal review, PII decryption auditing,
-    and guardrailed AI narrative generation.
-  license:
-    name: MIT
-    url: https://opensource.org/licenses/MIT
+    Synchronous PostGIS endpoints. JWT tid and sub establish tenant and actor;
+    any supplied X-Tenant-Id must match tid. The /v1/valuations/runs and
+    /v1/catchments/runs aliases remain available.
+security: [{Bearer: []}]
 paths:
   /v1/valuations:
     post:
-      summary: Execute or enqueue a bitemporal comparable-sales land valuation run
       operationId: createValuationRun
-      parameters:
-        - name: X-Tenant-Id
-          in: header
-          required: true
-          schema:
-            type: string
-        - name: Idempotency-Key
-          in: header
-          required: false
-          schema:
-            type: string
+      summary: Evaluate comparable sales with transaction and publication date bounds
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject_site_id]
+              properties:
+                subject_site_id: {type: string}
+                release_id: {type: string, default: rel-2026-q4}
+                as_of: {type: string, format: date}
+                known_at: {type: string, format: date}
+                radius_m: {type: number, exclusiveMinimum: 0}
+                area_m2: {type: number, exclusiveMinimum: 0}
+                zone_category: {type: string, enum: [residential, commercial, industrial]}
+                land_type: {type: string, enum: [vacant_land, land_with_building]}
       responses:
-        "200":
-          description: Deterministic valuation run completed
-        "202":
-          description: Valuation run accepted for async processing
-        "409":
-          description: Idempotency key conflict with different parameters
+        '200': {description: Valuation result or insufficient evidence}
+        '400': {description: Invalid input}
+        '404': {description: Subject missing or not entitled}
+        '409': {description: Idempotency key conflict}
   /v1/catchments:
     post:
-      summary: Execute or enqueue a network isochrone catchment & deduplicated population run
       operationId: createCatchmentRun
-      parameters:
-        - name: X-Tenant-Id
-          in: header
-          required: true
-          schema:
-            type: string
+      summary: Overlay a road-network or Euclidean catchment on entitled census meshes
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [site_a_id, site_b_id]
+              properties:
+                site_a_id: {type: string}
+                site_b_id: {type: string}
+                release_id: {type: string, description: Census mesh release; defaults to the current tenant publication}
+                road_release_id: {type: string, description: Road release for network mode; defaults to the current tenant publication}
+                cutoff_minutes: {type: integer, minimum: 1, maximum: 120, default: 10}
+                geometry_mode: {type: string, enum: [network, euclidean], default: network}
+                interpolation_mode: {type: string, enum: [centroid, areal_polygon], default: centroid}
+                bridge_open: {type: boolean, default: true}
       responses:
-        "200":
-          description: Deterministic catchment run completed
-        "202":
-          description: Catchment run accepted
+        '200': {description: Catchment result; confidential mesh populations and contributions are null}
+        '400': {description: Invalid catchment parameters}
+        '404': {description: Sites or entitled releases unavailable}
+        '409': {description: Idempotency key conflict}
   /v1/runs/{run_id}:
+    parameters: [{$ref: '#/components/parameters/RunId'}]
     get:
-      summary: Retrieve immutable analysis_run status, result metrics, and Lean 4 invariant checks
       operationId: getRun
-      parameters:
-        - name: run_id
-          in: path
-          required: true
-          schema:
-            type: string
+      summary: Retrieve persisted run status and result
       responses:
-        "200":
-          description: Analysis run detail
-        "404":
-          description: Run not found or outside tenant boundary
+        '200': {description: Analysis run detail}
+        '404': {description: Run missing or not entitled}
   /v1/runs/{run_id}/evidence:
+    parameters: [{$ref: '#/components/parameters/RunId'}]
     get:
-      summary: Retrieve comparable decisions or mesh contributions with dataset release provenance
       operationId: getRunEvidence
-      parameters:
-        - name: run_id
-          in: path
-          required: true
-          schema:
-            type: string
+      summary: Retrieve comparable decisions or mesh contributions with release provenance
       responses:
-        "200":
-          description: Detailed evidence records
+        '200': {description: Evidence records}
+        '404': {description: Run missing or not entitled}
   /v1/runs/{run_id}/reviews:
+    parameters: [{$ref: '#/components/parameters/RunId'}]
     post:
-      summary: Approve or reject a frozen analysis run (enforces Separation of Duties: reviewer != creator)
       operationId: reviewRun
-      parameters:
-        - name: run_id
-          in: path
-          required: true
-          schema:
-            type: string
+      summary: Approve or reject as a LICENSED_APPRAISER other than the run creator
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                decision: {type: string, enum: [approved, rejected], default: approved}
+                comment: {type: string}
       responses:
-        "200":
-          description: Review recorded and anchored to Azure Confidential Ledger
-        "403":
-          description: Separation of Duties violation (creator cannot self-approve)
-        "409":
-          description: Version conflict or un-frozen dataset release
+        '200': {description: PostgreSQL audit record; ledger_receipt_id is null}
+        '403': {description: Missing LICENSED_APPRAISER role}
+        '404': {description: Run missing or not entitled}
+        '409': {description: Self-review, already reviewed, or frozen-release requirement not met}
   /v1/runs/{run_id}/exports:
+    parameters: [{$ref: '#/components/parameters/RunId'}]
     post:
-      summary: Export approved run to GeoJSON or appraisal report within dataset entitlement scope
       operationId: exportRun
-      parameters:
-        - name: run_id
-          in: path
-          required: true
-          schema:
-            type: string
+      summary: Retrieve an approved JSON report for export-entitled datasets
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                format: {const: report}
       responses:
-        "200":
-          description: Entitled export payload
-        "403":
-          description: Export prohibited by dataset entitlement or unapproved run
+        '200': {description: JSON object with format and run}
+        '400': {description: Unsupported format}
+        '403': {description: Export prohibited or run unapproved}
+        '404': {description: Run missing}
   /v1/tiles/{layer}/{z}/{x}/{y}.mvt:
     get:
-      summary: Retrieve tenant- and entitlement-scoped Mapbox Vector Tile (MVT)
       operationId: getVectorTile
+      summary: Retrieve an entitlement-scoped Mapbox Vector Tile
       parameters:
-        - name: layer
-          in: path
-          required: true
-          schema:
-            type: string
-            enum: [sales, zones, meshes, sites, isochrones]
-        - name: z
-          in: path
-          required: true
-          schema:
-            type: integer
-        - name: x
-          in: path
-          required: true
-          schema:
-            type: integer
-        - name: y
-          in: path
-          required: true
-          schema:
-            type: integer
+        - {name: layer, in: path, required: true, schema: {type: string, enum: [sales, zones, meshes, roads]}}
+        - {name: z, in: path, required: true, schema: {type: integer, minimum: 0, maximum: 22}}
+        - {name: x, in: path, required: true, schema: {type: integer, minimum: 0}}
+        - {name: y, in: path, required: true, schema: {type: integer, minimum: 0}}
+        - {name: release_id, in: query, required: true, schema: {type: string}}
+        - {name: region_code, in: query, required: true, schema: {type: string}}
       responses:
-        "200":
-          description: Vector tile metadata / features
-        "403":
-          description: Zoom level or layer outside tenant entitlement
+        '200':
+          description: Binary MVT
+          content:
+            application/vnd.mapbox-vector-tile:
+              schema: {type: string, format: binary}
+        '400': {description: Invalid tile parameters}
+        '403': {description: Tile outside dataset entitlement}
   /v1/pii/decrypt:
     post:
-      summary: Privileged parcel/sale owner PII decryption with mandatory reason and Confidential Ledger receipt
       operationId: decryptPii
+      summary: Decrypt parcel PII as a LICENSED_APPRAISER or PRIVACY_OFFICER
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [parcel_pseudo_id, access_reason]
+              properties:
+                parcel_pseudo_id: {type: string}
+                access_reason: {type: string, minLength: 5}
       responses:
-        "200":
-          description: Masked or decrypted PII record with audit receipt
+        '200': {description: Cleartext and PostgreSQL audit ID; ledger_receipt_id is null}
+        '403': {description: Missing privileged role or meaningful reason}
+        '410': {description: Key erased or no longer available}
+        '503': {description: PII backend unavailable}
+  /v1/pii/shred:
+    post:
+      operationId: shredPii
+      summary: Erase a parcel key as PRIVACY_OFFICER
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [parcel_pseudo_id, reason]
+              properties:
+                parcel_pseudo_id: {type: string}
+                reason: {type: string, minLength: 5}
+      responses:
+        '200': {description: Erasure result with PostgreSQL audit ID}
+        '403': {description: Missing PRIVACY_OFFICER role}
+        '503': {description: PII backend unavailable}
+  /v1/audit-logs:
+    get:
+      operationId: listTenantAudit
+      summary: List audit records for the JWT tenant as COMPLIANCE_AUDITOR or PRIVACY_OFFICER
+      responses:
+        '200': {description: Tenant review and PII access audit records}
+        '403': {description: Missing audit role or tenant mismatch}
   /v1/ai/nl-filter:
     post:
-      summary: Convert natural-language query into schema-validated valuation/catchment filter DSL
       operationId: parseNaturalLanguageFilter
+      summary: Translate supported terms into a filter object without executing SQL
       responses:
-        "200":
-          description: Validated filter DSL
-  /v1/ai/narrative:
-      post:
-        summary: Generate grounded appraisal/catchment narrative citing only verified evidence IDs
-        operationId: generateGroundedNarrative
-        responses:
-          "200":
-            description: Evidence-cited narrative draft
+        '200': {description: Filter object}
+components:
+  parameters:
+    RunId: {name: run_id, in: path, required: true, schema: {type: string}}
+    IdempotencyKey: {name: Idempotency-Key, in: header, schema: {type: string}}
+  securitySchemes:
+    Bearer: {type: http, scheme: bearer, bearerFormat: JWT}

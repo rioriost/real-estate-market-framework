@@ -106,6 +106,8 @@ def evaluate_valuation_records(
     land_type: str = "vacant_land",
     release_id: str = "rel-2026-q4",
     created_by: str = "analyst-tanaka",
+    subject_location: tuple[float, float] | None = None,
+    subject_site_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Evaluates comparable sales records with bitemporal filtering (`as_of`, `known_at`),
@@ -116,11 +118,14 @@ def evaluate_valuation_records(
             "tenant_id": tenant_id,
             "as_of": as_of,
             "known_at": known_at,
-            "radius_m": round(float(radius_m), 2),
-            "area_m2": round(float(area_m2), 2),
+            "radius_m": radius_m,
+            "area_m2": area_m2,
             "zone_category": zone_category,
             "land_type": land_type,
             "release_id": release_id,
+            "subject_location": subject_location,
+            "subject_site_id": subject_site_id,
+            "created_by": created_by,
         },
         sort_keys=True,
     )
@@ -236,6 +241,7 @@ def evaluate_valuation_records(
         "rule_version": "val-rule-2026.1",
         "created_by": created_by,
         "subject": {
+            "location": subject_location,
             "area_m2": area_m2,
             "radius_m": radius_m,
             "zone_category": zone_category,

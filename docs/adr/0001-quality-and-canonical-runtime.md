@@ -16,25 +16,24 @@ In v1.x of `real-estate-market-framework`, the repository contained:
 ### 1. Single Canonical Python + PostGIS Runtime (`GIS-04`, `GIS-09`, `GIS-16`)
 - `api/domain/valuation.py`, `api/domain/catchment.py`, `routing/isochrone_engine.py`, and `api/repositories/postgis_repo.py` form the **single canonical domain and persistence layer**.
 - `web/bff/server.mjs` and `web/bff/engine.mjs` contain zero duplicated business logic; all `/cp/v1/*`, `/v1/*`, `/healthz`, and `/readyz` requests are forwarded to `api/server.py`.
-- Demo fallback state is isolated in `api/demo/fixtures_repo.py` and disabled whenever `DEMO_MODE=false` or `DATABASE_URL` is configured.
+- Demo state is isolated in `api/demo/fixtures_repo.py`, enabled only explicitly, and unavailable with `APP_ENV=production`. Non-demo startup requires a ready PostGIS database and a scoped non-owner connection.
 
 ### 2. Zero-Trust Principal Authentication & Separation of Duties (`GIS-01`, `GIS-02`, `GIS-13`)
-- `api/security/principal.py` validates `Authorization: Bearer <JWT>` (`HS256` / `RS256`) including `iss`, `aud`, `exp`, `nbf`, `sub`, `tid`, and `roles`.
-- When `DEMO_MODE=false`, unauthenticated requests fail closed (`401 UNAUTHENTICATED`), and any mismatch between `X-Tenant-Id` and JWT `tid` fails closed (`403 TENANT_CLAIM_MISMATCH`).
-- `submit_valuation_review` resolves `created_by` exclusively from immutable server/database storage (`gis_core.analysis_run.created_by`), rejecting client-supplied `created_by` overrides and enforcing `reviewer_id != created_by` (`409 SOD_SELF_APPROVAL_FORBIDDEN`).
-- Audit records (`gis_core.review_audit_log`, `owner_pii.pii_access_audit`) form an append-only SHA-256 hash chain (`prev_hash -> record_hash`) protected by PostgreSQL `BEFORE UPDATE OR DELETE` immutability triggers.
+- Non-demo calls require a verified bearer JWT. Production requires RS256 with a pinned RSA key plus configured `iss` and `aud`. Explicitly configured HS256 is non-production only. `tid` and `sub` are authoritative.
+- The control plane requires `PLATFORM_ADMIN` and uses a separate database login for registration. Audit reads require `COMPLIANCE_AUDITOR` or `PRIVACY_OFFICER` and are tenant-bound.
+- Reviews require `LICENSED_APPRAISER`, a currently entitled run, and a reviewer distinct from the persisted creator. Reviews and parcel accesses are recorded in PostgreSQL; no Azure Ledger receipts or external immutability guarantees are claimed.
 
-### 3. Real AEAD / `pgcrypto` PII Encryption & Crypto-Shredding (`GIS-03`)
-- `owner_pii.parcel_pii_vault` stores PGP/AES-256 encrypted ciphertexts (`pgp_sym_encrypt_bytea(..., 'cipher-algo=aes256')`) keyed by per-parcel keys in `owner_pii.parcel_encryption_key`, while `api/demo/fixtures_repo.py` uses `cryptography.hazmat.primitives.ciphers.aead.AESGCM` (AES-256-GCM with 96-bit nonce and `tenant_id:parcel_pseudo_id` AAD).
-- Crypto-Shredding irreversibly destroys the encryption key and zeroes the ciphertext (`410 PII_CRYPTO_SHREDDED`), while leaving `gis_core.analysis_run` valuation prices intact.
+### 3. AEAD PII Encryption & Key Erasure (`GIS-03`)
+- `owner_pii.parcel_owner_vault` stores AES-256-GCM ciphertext and a key identifier, not the key. Each parcel key lives in a private volume excluded from DB backups. A restore of pre-erasure ciphertext does not restore the key. Volume snapshots or other recoverable key copies invalidate the erasure claim.
+- Migration `006` refuses active legacy DB keys. Retiring legacy snapshots, migrating from a trusted source, and implementing and validating managed keys and Azure Confidential Ledger are deployment work, not covered by local evidence.
 
 ### 4. Dual Tenant Isolation & Fabric k-Anonymity (`GIS-05`, `GIS-06`, `GIS-07`)
 - Multi-tenant isolation defaults to **`DEPLOYMENT_STAMP`** and supports **`SHARED_RLS`** as a selectable option.
-- In PostgreSQL 17 (`db/migrations/005_quality_hardening.sql`), `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` are applied across all 9 spatial, run, audit, staging, job, and PII tables.
-- `gis_core.publish_k_anonymous_sales_stats` enforces `COUNT(*) >= 10` (`k >= 10`) before exposing aggregated metrics to Microsoft Fabric OneLake Mirroring.
+- Runtime PostGIS uses RLS and frozen-release region, tile zoom, and export entitlements. Catalog registration is not cloud provisioning. The app login cannot provision tenants or publish datasets.
+- Fabric's publication includes only `gis_core.fabric_sales_snapshot`. The fixed aggregate query withholds counts and prices for `k < 10`, and the snapshot rejects smaller groups. Production snapshot population and OneLake verification are blocked; changing the publication does not delete already mirrored data.
 
-### 5. Formal Proofs, 4-Lane Differential Testing, TLA+, and Bicep AST (`GIS-08`, `GIS-10`..`GIS-12`, `GIS-14`, `GIS-15`, `P5-GATE`, `P6-TLA`)
+### 5. Model, Runtime, and Infrastructure Evidence (`GIS-08`, `GIS-10`..`GIS-12`, `GIS-14`, `GIS-15`, `P5-GATE`, `P6-TLA`)
 - Lean 4 (`formal/GisSpec/`) proves 20 theorems with zero `sorry`, `admit`, or `axiom`.
-- `formal/tla/GisWorkflow.tla` specifies dataset staging, lease-fenced job execution, and SoD review invariants, verified across all 1,083 reachable states.
-- `tests/diff-harness/run_diff_10k.py` verifies 10,000 seeds across 4 lanes (`Lean 4 Oracle == Python Engine == SQLite Engine == Live PostgreSQL 17 / PostGIS 3.7`).
-- `infra/validate_infra.py` compiles `infra/main.bicep` and its modules into ARM JSON AST via `az bicep build` and asserts structural security invariants.
+- Official TLC v1.8.0 checks 3 invariants across 7,980 distinct states of the configured finite model. Terminal deadlocks are permitted; this is not a liveness result.
+- `tests/diff-harness/run_diff_10k.py` compares 10,000 model traces across Lean 4, Python, and SQLite. A separate live PostGIS suite uses a non-owner login and independent fixed expectations for valuation, RLS, publication, and spatial behavior.
+- `infra/validate_infra.py` asserts static ARM and SQL conditions, not cloud deployment success. CI reports evidence per commit. The authenticated PostGIS HTTP benchmark measures a warmed synthetic valuation replay, not production throughput or valuation accuracy.

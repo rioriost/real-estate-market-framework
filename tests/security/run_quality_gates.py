@@ -3,11 +3,11 @@
 Canonical Quality Gates & Release Evidence Runner (P5-GATE / P6-TLA).
 Executes real verification gates (no simulated PASS stubs):
   1. Lean 4 Formal Proofs (20 theorems, zero sorry/admit/axiom)
-  2. TLA+ State Machine Verification & Exhaustive Finite-State BFS Model Check
+  2. TLA+ State Machine Verification using TLC
   3. Static Analysis & Security (Ruff, Pyright, Bandit, SQLFluff)
   4. Bicep -> ARM JSON AST Structural Validation (az bicep build)
   5. Pytest Unit, Security, Spatial, Property & Live PostGIS 17 Integration (>=85% coverage)
-  6. 4-Lane Differential Testing (Lean 4 vs Python vs SQL Model vs Live PostGIS 17)
+  6. Three-model differential testing (Lean 4 vs Python vs SQLite)
   7. Web BFF & 3-Tier Portal E2E Verification
 """
 
@@ -17,13 +17,15 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 VENV_BIN = ROOT_DIR / ".venv" / "bin"
@@ -102,117 +104,28 @@ def verify_lean4_proofs() -> dict[str, Any]:
 
 
 def verify_tla_workflow_model() -> dict[str, Any]:
-    t0 = time.monotonic()
-    tla_path = ROOT_DIR / "formal" / "tla" / "GisWorkflow.tla"
-    cfg_path = ROOT_DIR / "formal" / "tla" / "GisWorkflow.cfg"
-    if not tla_path.exists() or not cfg_path.exists():
+    gate = "tla_workflow_model_check"
+    jar_env = os.environ.get("TLA_TOOLS_JAR")
+    if not jar_env or not Path(jar_env).is_file() or shutil.which("java") is None:
         return {
-            "gate": "tla_workflow_model_check",
-            "status": "FAIL",
-            "error": "Missing formal/tla/GisWorkflow.tla or GisWorkflow.cfg",
+            "gate": gate, "status": "BLOCKED", "error": "Java and TLA_TOOLS_JAR are required to run TLC",
         }
-
-    tla_text = tla_path.read_text(encoding="utf-8")
-    required_invariants = [
-        "SingleActiveReleasePerTenant",
-        "FencingTokenSafety",
-        "SoDNoSelfApproval",
-    ]
-    missing = [inv for inv in required_invariants if inv not in tla_text]
-    if missing:
-        return {
-            "gate": "tla_workflow_model_check",
-            "status": "FAIL",
-            "error": f"Missing required invariants in GisWorkflow.tla: {missing}",
-        }
-
-    # Exhaustive BFS model check of the GisWorkflow.tla state transitions
-    # State tuple:
-    #   rel_states: (r1_state, r2_state) for tenant_a
-    #   job_state: ("QUEUED"|"RUNNING"|"SUCCEEDED"|"DEAD_LETTER", fence_token, owner, w1_tok, w2_tok, committed_tok)
-    #   review_state: (status, requester, reviewer)
-    init_rel = ("STAGED", "STAGED")
-    init_job = ("QUEUED", 0, "NONE", 0, 0, 0)
-    init_rev = ("PENDING_REVIEW", "analyst_1", "NONE")
-    init_state = (init_rel, init_job, init_rev)
-
-    visited = {init_state}
-    queue = deque([init_state])
-    max_fence = 2
-    actors = ("analyst_1", "reviewer_2")
-    violations: list[str] = []
-
-    while queue:
-        rel, job, rev = queue.popleft()
-        r1, r2 = rel
-        j_st, j_tok, j_own, w1_tok, w2_tok, comm_tok = job
-        rev_st, rev_req, rev_actor = rev
-
-        # Check Invariant 1: SingleActiveReleasePerTenant
-        if r1 == "PUBLISHED" and r2 == "PUBLISHED":
-            violations.append(f"SingleActiveReleasePerTenant violated: {rel}")
-        # Check Invariant 2: FencingTokenSafety
-        if j_st == "SUCCEEDED" and (comm_tok != j_tok or comm_tok <= 0):
-            violations.append(f"FencingTokenSafety violated: {job}")
-        # Check Invariant 3: SoDNoSelfApproval
-        if rev_st in ("APPROVED", "REJECTED") and (rev_actor == "NONE" or rev_actor == rev_req):
-            violations.append(f"SoDNoSelfApproval violated: {rev}")
-
-        if violations:
-            break
-
-        next_states = []
-        # Release transitions
-        for idx, r_val in enumerate((r1, r2)):
-            if r_val == "STAGED":
-                for target in ("VALIDATED", "REJECTED"):
-                    n_rel = (target, r2) if idx == 0 else (r1, target)
-                    next_states.append((n_rel, job, rev))
-            elif r_val == "VALIDATED":
-                if idx == 0:
-                    other = "SUPERSEDED" if r2 == "PUBLISHED" else r2
-                    next_states.append((("PUBLISHED", other), job, rev))
-                else:
-                    other = "SUPERSEDED" if r1 == "PUBLISHED" else r1
-                    next_states.append(((other, "PUBLISHED"), job, rev))
-        if r1 == "PUBLISHED" and r2 == "SUPERSEDED":
-            next_states.append((("ROLLED_BACK", "PUBLISHED"), job, rev))
-        if r2 == "PUBLISHED" and r1 == "SUPERSEDED":
-            next_states.append((("PUBLISHED", "ROLLED_BACK"), job, rev))
-
-        # Job transitions
-        if j_st in ("QUEUED", "RUNNING") and j_tok < max_fence:
-            ntok = j_tok + 1
-            next_states.append((rel, ("RUNNING", ntok, "w_1", ntok, w2_tok, comm_tok), rev))
-            next_states.append((rel, ("RUNNING", ntok, "w_2", w1_tok, ntok, comm_tok), rev))
-        if j_st == "RUNNING":
-            if j_own == "w_1" and w1_tok == j_tok and w1_tok > 0:
-                next_states.append((rel, ("SUCCEEDED", j_tok, j_own, w1_tok, w2_tok, w1_tok), rev))
-                next_states.append((rel, ("DEAD_LETTER", j_tok, j_own, w1_tok, w2_tok, comm_tok), rev))
-            if j_own == "w_2" and w2_tok == j_tok and w2_tok > 0:
-                next_states.append((rel, ("SUCCEEDED", j_tok, j_own, w1_tok, w2_tok, w2_tok), rev))
-                next_states.append((rel, ("DEAD_LETTER", j_tok, j_own, w1_tok, w2_tok, comm_tok), rev))
-
-        # Review transitions
-        if rev_st == "PENDING_REVIEW":
-            for actor in actors:
-                if actor != rev_req:
-                    next_states.append((rel, job, ("APPROVED", rev_req, actor)))
-                    next_states.append((rel, job, ("REJECTED", rev_req, actor)))
-
-        for ns in next_states:
-            if ns not in visited:
-                visited.add(ns)
-                queue.append(ns)
-
-    elapsed = round(time.monotonic() - t0, 3)
+    spec_dir = ROOT_DIR / "formal" / "tla"
+    with tempfile.TemporaryDirectory(prefix="gis-tlc-") as directory:
+        work = Path(directory)
+        for name in ("GisWorkflow.tla", "GisWorkflow.cfg"):
+            shutil.copyfile(spec_dir / name, work / name)
+        rc, out, err, elapsed = _run_cmd(
+            ["java", "-cp", str(Path(jar_env).resolve()), "tlc2.TLC", "-workers", "1", "GisWorkflow.tla"],
+            cwd=work,
+        )
+    match = re.search(r"(\d+) distinct states found, 0 states left on queue", out)
     return {
-        "gate": "tla_workflow_model_check",
-        "status": "PASS" if not violations else "FAIL",
+        "gate": gate,
+        "status": "PASS" if rc == 0 and match and "Model checking completed" in out else "FAIL",
         "elapsed_sec": elapsed,
-        "reachable_states_explored": len(visited),
-        "invariants_verified": required_invariants,
-        "violations": violations,
+        "reachable_states_explored": int(match[1]) if match else None,
+        "tlc_output": out + err,
     }
 
 
@@ -261,7 +174,20 @@ def verify_bicep_ast() -> dict[str, Any]:
     }
 
 
+def verify_db_invariants() -> dict[str, Any]:
+    gate = "postgis_sql_invariants_nonowner"
+    dsn = os.environ.get("GIS_TEST_DATABASE_URL")
+    if not dsn or os.environ.get("GIS_TEST_ISOLATED") != "1" or shutil.which("psql") is None:
+        return {"gate": gate, "status": "BLOCKED", "error": "A disposable app DSN and psql are required"}
+    rc, out, err, elapsed = _run_cmd(["psql", dsn, "-X", "-v", "ON_ERROR_STOP=1", "-f", "db/tests/01_pgtap_gis_rls.sql"])
+    return {"gate": gate, "status": "PASS" if rc == 0 else "FAIL", "elapsed_sec": elapsed, "output": out + err}
+
+
 def verify_pytest_and_coverage() -> dict[str, Any]:
+    gate = "postgis_runtime_and_pytest"
+    required = ("GIS_ADMIN_DATABASE_URL", "GIS_TEST_DATABASE_URL", "GIS_TEST_PLATFORM_DATABASE_URL")
+    if not all(os.environ.get(name) for name in required) or os.environ.get("GIS_TEST_ISOLATED") != "1":
+        return {"gate": gate, "status": "BLOCKED", "error": f"Disposable DSNs and GIS_TEST_ISOLATED=1 required: {', '.join(required)}"}
     cmd = [
         _resolve_bin("pytest"),
         "--cov=api",
@@ -272,7 +198,11 @@ def verify_pytest_and_coverage() -> dict[str, Any]:
         "--cov-report=term",
         "--cov-fail-under=85",
     ]
-    rc, out, err, elapsed = _run_cmd(cmd, timeout=300)
+    with tempfile.TemporaryDirectory(prefix="gis-pytest-") as directory:
+        junit = Path(directory) / "results.xml"
+        rc, out, err, elapsed = _run_cmd([*cmd, f"--junitxml={junit}"], timeout=300)
+        # This file is generated locally by pytest, not supplied by a caller.
+        skipped = len(ElementTree.parse(junit).findall(".//skipped")) if junit.exists() else None  # noqa: S314
     total_cov = None
     for line in out.splitlines():
         if line.startswith("TOTAL"):
@@ -280,19 +210,17 @@ def verify_pytest_and_coverage() -> dict[str, Any]:
             if parts and parts[-1].endswith("%"):
                 total_cov = parts[-1]
     return {
-        "gate": "pytest_and_coverage",
-        "status": "PASS" if rc == 0 else "FAIL",
+        "gate": gate,
+        "status": "PASS" if rc == 0 and skipped == 0 else "FAIL",
         "elapsed_sec": elapsed,
         "total_coverage": total_cov,
-        "database_backed": bool(os.environ.get("DATABASE_URL")),
+        "skipped": skipped,
         "output_tail": "\n".join((out + err).strip().splitlines()[-15:]),
     }
 
 
 def verify_diff_harness(seeds: int) -> dict[str, Any]:
     cmd = [_resolve_bin("python"), "tests/diff-harness/run_diff_10k.py", "--seeds", str(seeds)]
-    if not os.environ.get("DATABASE_URL"):
-        cmd.append("--allow-no-postgis")
     rc, out, err, elapsed = _run_cmd(cmd, timeout=600)
     parsed: dict[str, Any] = {}
     if out.strip():
@@ -301,8 +229,8 @@ def verify_diff_harness(seeds: int) -> dict[str, Any]:
         except json.JSONDecodeError:
             parsed = {"raw": out.strip()}
     return {
-        "gate": "differential_harness_4lane",
-        "status": "PASS" if rc == 0 else "FAIL",
+        "gate": "model_differential_three_lanes",
+        "status": "PASS" if rc == 0 and parsed.get("seeds_compared") == seeds and parsed.get("mismatches") == 0 else "FAIL",
         "elapsed_sec": elapsed,
         "report": parsed if parsed else (err or out).strip(),
     }
@@ -324,7 +252,7 @@ def verify_web_e2e() -> dict[str, Any]:
             except json.JSONDecodeError:
                 pass
     return {
-        "gate": "web_bff_and_3tier_e2e",
+        "gate": "demo_web_bff_and_3tier_e2e",
         "status": "PASS" if rc == 0 else "FAIL",
         "elapsed_sec": elapsed,
         "summary": parsed if parsed else "\n".join((out + err).strip().splitlines()[-10:]),
@@ -333,15 +261,18 @@ def verify_web_e2e() -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run canonical quality gates and emit release evidence.")
-    parser.add_argument("--seeds", type=int, default=1000, help="Number of seeds for 4-lane differential harness")
+    parser.add_argument("--seeds", type=int, default=10000, help="Number of model seeds to compare")
     parser.add_argument("--output", type=str, default="", help="Optional path to write release-evidence.json")
     args = parser.parse_args()
+    if args.seeds < 10000:
+        parser.error("The release evidence gate requires at least 10,000 model seeds")
 
     gates = [
         verify_lean4_proofs(),
         verify_tla_workflow_model(),
         verify_static_analysis(),
         verify_bicep_ast(),
+        verify_db_invariants(),
         verify_pytest_and_coverage(),
         verify_diff_harness(args.seeds),
         verify_web_e2e(),
@@ -351,23 +282,34 @@ def main() -> int:
         {
             "gate": "azure_bicep_what_if_live_subscription",
             "status": "BLOCKED",
-            "reason": "Requires live Azure subscription credentials (AZ_SUBSCRIPTION_ID) and Entra tenant context; offline ARM JSON AST compilation passed via az bicep build.",
+            "reason": "Requires live Azure subscription and Entra tenant context; offline ARM AST result is reported separately.",
         },
         {
             "gate": "azure_fabric_onelake_live_mirroring",
             "status": "BLOCKED",
-            "reason": "Requires live Microsoft Fabric capacity & OneLake workspace endpoint; publication whitelist & k>=10 gate enforced in PostGIS 17.",
+            "reason": "Snapshot has no production population workflow; verify the destination and purge any previously mirrored raw rows.",
+        },
+        {
+            "gate": "azure_managed_pii_keys_and_confidential_ledger",
+            "status": "BLOCKED",
+            "reason": "Only file-backed parcel keys and PostgreSQL audit are implemented; no Azure Ledger receipts are claimed.",
         },
     ]
 
-    overall_status = "PASS" if all(g["status"] == "PASS" for g in gates) else "FAIL"
+    statuses = {gate["status"] for gate in gates}
+    overall_status = "FAIL" if "FAIL" in statuses else ("BLOCKED" if "BLOCKED" in statuses else "PASS")
+    rc, sha, _, _ = _run_cmd(["git", "rev-parse", "HEAD"])
+    status_rc, status, _, _ = _run_cmd(["git", "status", "--porcelain"])
     evidence = {
-        "schema_version": "2.0.0",
+        "schema_version": "3.0.0",
+        "commit_sha": sha.strip() if rc == 0 else None,
+        "worktree_dirty": bool(status.strip()) if status_rc == 0 else None,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "overall_local_ci_status": overall_status,
+        "production_release_status": "BLOCKED",
         "environment": {
             "python_version": sys.version.split()[0],
-            "database_url_configured": bool(os.environ.get("DATABASE_URL")),
+            "isolated_database_configured": os.environ.get("GIS_TEST_ISOLATED") == "1",
         },
         "verification_gates": gates,
         "live_cloud_gates": cloud_deployment_gates,

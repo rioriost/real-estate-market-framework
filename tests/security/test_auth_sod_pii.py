@@ -5,13 +5,17 @@ Security, Principal Authentication, Server-Side SoD, and Real AES-256-GCM PII Cr
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 import api.server as api_server
 from api.demo.fixtures_repo import (
@@ -24,6 +28,7 @@ from api.security.principal import (
     PrincipalAuthError,
     authenticate_principal,
     mint_signed_jwt,
+    validate_production_auth,
     verify_signed_jwt,
 )
 
@@ -87,6 +92,63 @@ def test_hs256_jwt_issue_and_verify_variants(monkeypatch: pytest.MonkeyPatch) ->
         verify_signed_jwt(expired_tok, secret=secret)
     assert exc_info.value.error_code == "EXPIRED_JWT_TOKEN"
 
+
+def test_production_requires_pinned_rs256_and_claim_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.delenv("GIS_JWT_ISSUER", raising=False)
+    with pytest.raises(ValueError, match="GIS_JWT_ISSUER"):
+        validate_production_auth()
+    monkeypatch.setenv("GIS_JWT_ISSUER", "https://issuer.example")
+    monkeypatch.setenv("GIS_JWT_AUDIENCE", "gis-api")
+    monkeypatch.setenv("GIS_JWT_RS256_PUBLIC_KEY", "not a PEM key")
+    with pytest.raises(ValueError):
+        validate_production_auth()
+    with pytest.raises(PrincipalAuthError, match="MISSING_BEARER_TOKEN"):
+        authenticate_principal(headers={"X-Tenant-Id": "t1"})
+
+    secret = b"fixture-hmac-key-material-at-least-32-bytes"
+    with pytest.raises(PrincipalAuthError, match="UNSUPPORTED_JWT_ALG"):
+        verify_signed_jwt(mint_signed_jwt("t1", "actor-1", secret=secret), secret=secret)
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    monkeypatch.setenv("GIS_JWT_RS256_PUBLIC_KEY", pem.decode("ascii"))
+    validate_production_auth()
+
+    def encode(data: bytes) -> bytes:
+        return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+    def sign(**claims: Any) -> str:
+        payload = {"iss": "https://issuer.example", "aud": ["gis-api"], "tid": "t1", "sub": "actor-1",
+                   "roles": ["ANALYST"], "exp": int(time.time()) + 600, **claims}
+        message = b".".join((encode(b'{"alg":"RS256"}'), encode(json.dumps(payload).encode())))
+        signature = encode(key.sign(message, padding.PKCS1v15(), hashes.SHA256()))
+        return b".".join((message, signature)).decode("ascii")
+
+    assert authenticate_principal(headers={"Authorization": f"Bearer {sign()}"}).actor_id == "actor-1"
+    for substitutions in ({"iss": "wrong"}, {"aud": "wrong"}, {"nbf": int(time.time()) + 60}):
+        with pytest.raises(PrincipalAuthError, match="INVALID_JWT_CLAIMS"):
+            verify_signed_jwt(sign(**substitutions))
+    with pytest.raises(PrincipalAuthError, match="INVALID_JWT_SIGNATURE"):
+        verify_signed_jwt(sign().rsplit(".", 1)[0] + ".aW52YWxpZA")
+
+
+def test_non_demo_does_not_start_or_serve_without_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("APP_ENV", "DEMO_MODE", "STORAGE_MODE", "GIS_DATABASE_URL", "DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(SystemExit, match="DATABASE_URL"):
+        api_server.run_server()
+    with api_server.create_api_server(port=0) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            target = f"http://127.0.0.1:{server.server_port}"
+            assert _http_call(target, "GET", "/healthz")[1]["storage_backend"] == "unconfigured"
+            assert _http_call(target, "GET", "/readyz") == (503, {"error": "DATABASE_NOT_CONFIGURED", "ready": False})
+        finally:
+            server.shutdown()
+            worker.join()
 
 def test_authenticate_principal_claim_binding_and_dev_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     secret = "unit-test-hmac-secret-key-2026-32bytes"
@@ -242,6 +304,8 @@ def test_demo_fixtures_repository_encryption_sod_and_shredding() -> None:
 
 def test_http_api_server_end_to_end_and_negative_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("APP_ENV", "demo")
+    monkeypatch.setenv("GIS_JWT_HS256_SECRET", "isolated-demo-test-hmac-key-material")
     monkeypatch.setenv("GIS_API_QUIET", "1")
     DEMO_FIXTURES_REPO.reset()
 

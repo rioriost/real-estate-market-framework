@@ -15,7 +15,8 @@ INSERT INTO gis_core.dataset_release (
     release_id, source_provider, dataset_kind, srid, coord_transform_ver, raw_sha256, is_frozen, valid_from, published_at, license_summary
 ) VALUES
     ('rel-2026-q4', 'MLIT Reinfolib + Tenant Verified Closings', 'tenant_sales', 4326, 'PROJ-9.5-JGD2024', '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08', TRUE, '2025-10-01', '2026-10-01', 'Commercial Appraisal & Internal Export Permitted'),
-    ('estat-2025-r2', 'e-Stat Census Mesh Statistics', 'estat_mesh', 4326, 'PROJ-9.5-JGD2024', '4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a', TRUE, '2025-01-01', '2026-04-01', 'Catchment Aggregation Permitted; Preserve Confidential Cells')
+    ('estat-2025-r2', 'Synthetic census mesh fixture', 'estat_mesh', 4326, 'PROJ-9.5-JGD2024', '4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a', TRUE, '2025-01-01', '2026-04-01', 'Catchment Aggregation Permitted; Preserve Confidential Cells'),
+    ('roads-tokyo-fixture', 'Synthetic road topology fixture', 'road_graph', 4326, 'EPSG:6677', encode(digest('roads-tokyo-fixture-v1', 'sha256'), 'hex'), TRUE, '2025-01-01', '2026-04-01', 'Test data only')
 ON CONFLICT (release_id) DO NOTHING;
 
 INSERT INTO gis_core.dataset_entitlement (
@@ -24,7 +25,9 @@ INSERT INTO gis_core.dataset_entitlement (
     ('tenant-mitsui-stamp', 'rel-2026-q4', ARRAY['13101', '13102', '13103', '13104'], 18, TRUE, '2027-12-31', 'ent-mitsui-2026q4'),
     ('tenant-mitsui-stamp', 'estat-2025-r2', ARRAY['13101', '13102', '13103', '13104'], 18, TRUE, '2027-12-31', 'ent-mitsui-estat'),
     ('tenant-urban-rls', 'rel-2026-q4', ARRAY['13101', '13102'], 16, TRUE, '2027-12-31', 'ent-urban-2026q4'),
-    ('tenant-urban-rls', 'estat-2025-r2', ARRAY['13101', '13102'], 16, TRUE, '2027-12-31', 'ent-urban-estat')
+    ('tenant-urban-rls', 'estat-2025-r2', ARRAY['13101', '13102'], 16, TRUE, '2027-12-31', 'ent-urban-estat'),
+    ('tenant-mitsui-stamp', 'roads-tokyo-fixture', ARRAY['13101'], 18, TRUE, '2027-12-31', 'ent-mitsui-road-fixture'),
+    ('tenant-urban-rls', 'roads-tokyo-fixture', ARRAY['13101'], 16, TRUE, '2027-12-31', 'ent-urban-road-fixture')
 ON CONFLICT (tenant_id, release_id) DO NOTHING;
 
 -- Subject Property (150 m2 Residential Land in 13101)
@@ -54,69 +57,6 @@ INSERT INTO gis_core.sale_record (
     ('tenant-urban-rls', 'rel-2026-q4', 'E', '13101', 'parcel-p-005', 'vacant_land', 'residential', 'verified_point', 29250000, 150.00, 19.5000, 1.0000, '2026-09-18', '2026-09-18', '2026-10-15', ST_SetSRID(ST_MakePoint(139.7483755, 35.6763582), 4326))
 ON CONFLICT (tenant_id, release_id, sale_id) DO UPDATE
     SET geom = EXCLUDED.geom;
-
--- Isolated PII Vault entries for Sales A-E (Real pgcrypto AES-256 encryption + per-parcel DEK)
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-mitsui-stamp', 'parcel-p-001',
-    '東京都千代田区一番町 12番4号', '山田 健太郎（個人）',
-    '東京都千代田区一番町 12-*-*', '個人所有者（動的マスク済：山* *太郎）',
-    'https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-mitsui-001'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-mitsui-stamp', 'parcel-p-002',
-    '東京都千代田区一番町 18番2号', '東京都市開発株式会社',
-    '東京都千代田区一番町 18-*-*', '法人所有者（動的マスク済：東*都市開発）',
-    'https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-mitsui-002'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-mitsui-stamp', 'parcel-p-003',
-    '東京都千代田区二番町 4番9号', '佐藤 美咲（個人）',
-    '東京都千代田区二番町 4-*-*', '個人所有者（動的マスク済：佐* *子）',
-    'https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-mitsui-003'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-mitsui-stamp', 'parcel-p-004',
-    '東京都千代田区麹町 3番1号', '中央商業ビルディング株式会社',
-    '東京都千代田区麹町 3-*-*', '法人所有者（動的マスク済：中央*業ビル）',
-    'https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-mitsui-004'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-mitsui-stamp', 'parcel-p-005',
-    '東京都千代田区二番町 9番7号', '鈴木 誠一（個人）',
-    '東京都千代田区二番町 9-*-*', '個人所有者（動的マスク済：鈴* *一）',
-    'https://kv-stamp-mitsui.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-mitsui-005'
-);
-
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-urban-rls', 'parcel-p-001',
-    '東京都千代田区一番町 12番4号', '山田 健太郎（個人）',
-    '東京都千代田区一番町 12-*-*', '個人所有者（動的マスク済：山* *太郎）',
-    'https://kv-shared-pool.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-urban-001'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-urban-rls', 'parcel-p-002',
-    '東京都千代田区一番町 18番2号', '東京都市開発株式会社',
-    '東京都千代田区一番町 18-*-*', '法人所有者（動的マスク済：東*都市開発）',
-    'https://kv-shared-pool.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-urban-002'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-urban-rls', 'parcel-p-003',
-    '東京都千代田区二番町 4番9号', '佐藤 美咲（個人）',
-    '東京都千代田区二番町 4-*-*', '個人所有者（動的マスク済：佐* *子）',
-    'https://kv-shared-pool.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-urban-003'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-urban-rls', 'parcel-p-004',
-    '東京都千代田区麹町 3番1号', '中央商業ビルディング株式会社',
-    '東京都千代田区麹町 3-*-*', '法人所有者（動的マスク済：中央*業ビル）',
-    'https://kv-shared-pool.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-urban-004'
-);
-SELECT owner_pii.upsert_encrypted_parcel_pii(
-    'tenant-urban-rls', 'parcel-p-005',
-    '東京都千代田区二番町 9番7号', '鈴木 誠一（個人）',
-    '東京都千代田区二番町 9-*-*', '個人所有者（動的マスク済：鈴* *一）',
-    'https://kv-shared-pool.vault.azure.net/keys/cmk-pii/v1', 'dek-secret-urban-005'
-);
 
 -- Seed Zoning Polygons (13101 Chiyoda & 13103 Minato) and run ST_Subdivide
 INSERT INTO gis_core.zone_polygon (
@@ -194,3 +134,14 @@ ON CONFLICT (release_id, mesh_code) DO UPDATE
         is_confidential = EXCLUDED.is_confidential,
         suppression_symbol = EXCLUDED.suppression_symbol,
         geom = EXCLUDED.geom;
+
+-- Persist fixture connectivity so the test exercises the same input path as imported roads.
+INSERT INTO gis_core.road_edge (release_id, edge_id, region_code, from_node, to_node, travel_minutes, is_bridge, geom)
+SELECT 'roads-tokyo-fixture', a.mesh_code || '-' || b.mesh_code, a.region_code, a.mesh_code, b.mesh_code,
+           2.5, a.grid_col = 3 AND b.grid_col = 4,
+           ST_MakeLine(ST_Centroid(a.geom), ST_Centroid(b.geom))
+  FROM gis_core.mesh_stat a JOIN gis_core.mesh_stat b ON a.release_id = b.release_id AND a.region_code = b.region_code
+ WHERE a.release_id = 'estat-2025-r2' AND a.region_code = '13101'
+   AND ((a.grid_col = b.grid_col AND a.grid_row + 1 = b.grid_row)
+            OR (a.grid_row = b.grid_row AND a.grid_col + 1 = b.grid_col AND (a.grid_col <> 3 OR a.grid_row = 1)))
+ON CONFLICT (release_id, edge_id) DO NOTHING;

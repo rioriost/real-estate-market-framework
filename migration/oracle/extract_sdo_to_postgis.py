@@ -14,10 +14,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from functools import partial
 from typing import Any
 
 import pyproj
+from pyproj.exceptions import ProjError
+from shapely import get_coordinates
 from shapely import wkt as shapely_wkt
+from shapely.errors import GEOSException
 from shapely.ops import transform as shapely_transform
 from shapely.validation import explain_validity, make_valid
 
@@ -43,7 +48,10 @@ def transform_and_validate_sdo_row(
     Returns `(converted_feature, quarantine_record)`.
     """
     feature_id = str(row.get("feature_id", "UNKNOWN"))
-    source_srid = int(row.get("sdo_srid", 6668))
+    try:
+        source_srid = int(row["sdo_srid"])
+    except (KeyError, ValueError, TypeError):
+        return None, {"feature_id": feature_id, "quarantine_reason": "MISSING_OR_INVALID_SOURCE_SRID"}
     if source_srid not in ALLOWED_SOURCE_SRIDS:
         return None, {
             "feature_id": feature_id,
@@ -51,10 +59,12 @@ def transform_and_validate_sdo_row(
             "quarantine_reason": f"UNSUPPORTED_SOURCE_SRID: {source_srid}",
         }
 
-    raw_wkt = str(row.get("wkt", "POINT(139.750000 35.680000)"))
+    raw_wkt = row.get("wkt")
+    if not isinstance(raw_wkt, str) or not raw_wkt.strip():
+        return None, {"feature_id": feature_id, "source_srid": source_srid, "quarantine_reason": "MISSING_GEOMETRY"}
     try:
         geom = shapely_wkt.loads(raw_wkt)
-    except Exception as exc:
+    except (GEOSException, ValueError) as exc:
         return None, {
             "feature_id": feature_id,
             "source_srid": source_srid,
@@ -67,15 +77,17 @@ def transform_and_validate_sdo_row(
             "source_srid": source_srid,
             "quarantine_reason": "EMPTY_GEOMETRY",
         }
+    bounds = geom.bounds
+    geographic = pyproj.CRS.from_epsg(source_srid).is_geographic
+    if not all(math.isfinite(coord) for xy in get_coordinates(geom, include_z=geom.has_z) for coord in xy) or (
+        geographic and not (-180 <= bounds[0] <= bounds[2] <= 180 and -90 <= bounds[1] <= bounds[3] <= 90)
+    ):
+        return None, {"feature_id": feature_id, "source_srid": source_srid, "quarantine_reason": "COORDINATE_OUT_OF_RANGE"}
 
     flagged_self_intersection = bool(row.get("sdo_self_intersection", False))
     geom_is_valid = bool(geom.is_valid)
     needs_repair = flagged_self_intersection or (not geom_is_valid)
     validity_detail = "Valid Geometry" if geom_is_valid else explain_validity(geom)
-
-    to_metric = _get_transformer(source_srid, METRIC_SRID_TOKYO)
-    metric_before = shapely_transform(to_metric.transform, geom)
-    area_before_m2 = abs(float(metric_before.area))
 
     repaired_geom = make_valid(geom) if not geom_is_valid else geom
     if repaired_geom.is_empty:
@@ -85,11 +97,19 @@ def transform_and_validate_sdo_row(
             "quarantine_reason": f"MAKE_VALID_PRODUCED_EMPTY_GEOMETRY: {validity_detail}",
         }
 
-    to_target = _get_transformer(source_srid, target_srid)
-    target_geom = shapely_transform(to_target.transform, repaired_geom)
-    target_to_metric = _get_transformer(target_srid, METRIC_SRID_TOKYO)
-    metric_after = shapely_transform(target_to_metric.transform, target_geom)
+    try:
+        to_metric = _get_transformer(source_srid, METRIC_SRID_TOKYO)
+        metric_before = shapely_transform(partial(to_metric.transform, errcheck=True), geom)
+        area_before_m2 = abs(float(metric_before.area))
+        to_target = _get_transformer(source_srid, target_srid)
+        target_geom = shapely_transform(partial(to_target.transform, errcheck=True), repaired_geom)
+        target_to_metric = _get_transformer(target_srid, METRIC_SRID_TOKYO)
+        metric_after = shapely_transform(partial(target_to_metric.transform, errcheck=True), target_geom)
+    except (ProjError, ValueError) as exc:
+        return None, {"feature_id": feature_id, "source_srid": source_srid, "quarantine_reason": f"CRS_TRANSFORM_FAILED: {exc}"}
     area_after_m2 = abs(float(metric_after.area))
+    if not math.isfinite(area_before_m2) or not math.isfinite(area_after_m2) or not target_geom.is_valid:
+        return None, {"feature_id": feature_id, "source_srid": source_srid, "quarantine_reason": "INVALID_TRANSFORMED_GEOMETRY"}
 
     area_delta_ratio = 0.0
     if area_before_m2 > 1e-6:
@@ -120,7 +140,7 @@ def transform_and_validate_sdo_row(
         "validity_diagnostics": validity_detail,
         "area_m2_epsg6677": round(area_after_m2, 3),
         "area_delta_ratio": round(area_delta_ratio, 8),
-        "wkt_4326": shapely_wkt.dumps(target_geom, rounding_precision=7),
+        ("wkt_4326" if target_srid == 4326 else "wkt"): shapely_wkt.dumps(target_geom, rounding_precision=7),
     }, None
 
 

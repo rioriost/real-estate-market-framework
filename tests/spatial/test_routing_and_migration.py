@@ -115,6 +115,16 @@ def test_oracle_sdo_to_postgis_geometry_and_crs_transformation() -> None:
     assert summary["repaired_geometries"] == 1
     assert summary["quarantined_count"] == 4
 
+    for row, expected in (
+        ({"wkt": "POINT (139.75 35.68)"}, "MISSING_OR_INVALID_SOURCE_SRID"),
+        ({"sdo_srid": 6668}, "MISSING_GEOMETRY"),
+        ({"sdo_srid": 6668, "wkt": "POINT (139.75 95)"}, "COORDINATE_OUT_OF_RANGE"),
+        ({"sdo_srid": 6668, "wkt": "LINESTRING (139.75 35.68, NaN 35.68, 139.76 35.69)"}, "COORDINATE_OUT_OF_RANGE"),
+    ):
+        converted, quarantine = transform_and_validate_sdo_row(row)
+        assert converted is None and quarantine is not None
+        assert quarantine["quarantine_reason"] == expected
+
     # Discrepancy clustering
     clusters = classify_spatial_discrepancies(
         [

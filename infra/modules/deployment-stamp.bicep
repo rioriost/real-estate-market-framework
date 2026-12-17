@@ -270,6 +270,10 @@ resource gisApiApp 'Microsoft.App/containerApps@2024-03-01' = {
               value: '8000'
             }
             {
+              name: 'APP_ENV'
+              value: 'production'
+            }
+            {
               name: 'GIS_BIND_HOST'
               value: '0.0.0.0'
             }
