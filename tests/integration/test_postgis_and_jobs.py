@@ -103,14 +103,21 @@ def verified_postgis_fixture() -> None:
         pytest.fail(f"Disposable PostGIS fixture preflight: {evidence['error']}")
 
 
-@pytest.mark.parametrize(("publication", "allowed"), [
-    ("pub_fabric_onelake_gis", True),
-    ("fabric_fixture_multi", False),
-    ("fabric_fixture_untracked", False),
-    (None, False),
+@pytest.mark.parametrize(("publication", "setup", "allowed"), [
+    ("pub_fabric_onelake_gis", "", True),
+    (
+        "fabric_fixture_multi",
+        "CREATE PUBLICATION fabric_fixture_multi FOR TABLE gis_core.fabric_sales_snapshot, gis_core.dataset_release;",
+        False,
+    ),
+    ("fabric_fixture_all", "CREATE PUBLICATION fabric_fixture_all FOR ALL TABLES;", False),
+    ("fabric_fixture_schema", "CREATE PUBLICATION fabric_fixture_schema FOR TABLES IN SCHEMA gis_core;", False),
+    ("fabric_fixture_empty", "CREATE PUBLICATION fabric_fixture_empty;", False),
+    ("fabric_fixture_untracked", "", False),
+    (None, "", False),
 ])
 def test_fabric_publication_verifier_requires_the_selected_snapshot_only(
-    verified_postgis_fixture: None, publication: str | None, allowed: bool,
+    verified_postgis_fixture: None, publication: str | None, setup: str, allowed: bool,
 ) -> None:
     args = ["psql", ADMIN_DSN, "-XqAt", "-v", "ON_ERROR_STOP=1"]
     if publication is not None:
@@ -118,8 +125,7 @@ def test_fabric_publication_verifier_requires_the_selected_snapshot_only(
     result = subprocess.run(
         [
             *args,
-            "-c", "BEGIN; CREATE PUBLICATION fabric_fixture_multi FOR TABLE "
-            "gis_core.fabric_sales_snapshot, gis_core.dataset_release;",
+            "-c", f"BEGIN; {setup}",
             "-f", str(REPO_ROOT / "infra/fabric/verify-onelake-publication.sql"),
             "-c", "ROLLBACK;",
         ],
@@ -1474,6 +1480,8 @@ def test_postgis_repository_lifecycle_rls_sod_pii_and_jobs(postgis_repo: PostGIS
     assert 0 < cat["pop_union"] < 3000
     assert any(0 < cell["weight_a"] < 1 for cell in cat["cells"])
     assert cat["pop_union"] == cat["pop_a"] + cat["pop_added_b"]
+    assert cat["pop_union"] + cat["pop_overlap"] == cat["pop_a"] + cat["pop_b"]
+    assert cat["pop_added_b"] <= cat["pop_b"]
 
     # Review: SoD self-approval rejected, valid approval succeeds, duplicate review rejected
     with pytest.raises(LookupError):
@@ -1550,6 +1558,8 @@ def test_postgis_repository_lifecycle_rls_sod_pii_and_jobs(postgis_repo: PostGIS
             actor_role="PRIVACY_OFFICER",
             access_reason="削除後の再復号試行テスト",
         )
+    saved_valuation = postgis_repo.get_analysis_run("tenant-mitsui-stamp", val["run_id"])
+    assert saved_valuation is not None and saved_valuation["total_price_yen"] == val["total_price_yen"]
 
     # Spatial k-Anonymity aggregation
     k_stats = postgis_repo.query_k_anonymous_sales_stats(
@@ -1585,13 +1595,9 @@ def test_postgis_repository_lifecycle_rls_sod_pii_and_jobs(postgis_repo: PostGIS
     )
     assert j1["job_id"] == j1_dup["job_id"]
 
-    with pytest.raises(psycopg.Error, match="IDEMPOTENCY_PAYLOAD_MISMATCH"):
-        db_queue.enqueue(
-            tenant_id="tenant-mitsui-stamp",
-            idempotency_key="idem-db-1",
-            job_kind="valuation",
-            payload={"site_id": "DIFFERENT_PAYLOAD"},
-        )
+    for kind, payload in (("valuation", {"site_id": "DIFFERENT_PAYLOAD"}), ("catchment", j1["payload"])):
+        with pytest.raises(psycopg.Error, match="IDEMPOTENCY_PAYLOAD_MISMATCH"):
+            db_queue.enqueue("tenant-mitsui-stamp", "idem-db-1", kind, payload)
 
     claim1 = db_queue.claim(j1["job_id"], lease_seconds=1, tenant_id="tenant-mitsui-stamp")
     import time
@@ -1612,6 +1618,28 @@ def test_postgis_repository_lifecycle_rls_sod_pii_and_jobs(postgis_repo: PostGIS
         tenant_id="tenant-mitsui-stamp",
     )
     assert done["status"] == "completed"
+
+
+@pytest.mark.parametrize(("signature", "migration"), [
+    ("enqueue_async_job(text,text,text,text,jsonb,text)", "007_gis_runtime.sql"),
+    ("complete_async_job(text,text,text,jsonb)", "022_job_completion_deadline.sql"),
+], ids=["enqueue", "complete"])
+def test_installed_job_function_matches_formal_source(
+    verified_postgis_fixture: None, signature: str, migration: str,
+) -> None:
+    source = (REPO_ROOT / "db" / "migrations" / migration).read_text(encoding="utf-8")
+    name = signature.split("(", 1)[0]
+    function = source.split(f"CREATE OR REPLACE FUNCTION gis_core.{name}(", 1)[1]
+    body = function.split("$$", 2)[1]
+    with psycopg.connect(APP_DSN) as conn:
+        actual = conn.execute(
+            """
+            SELECT prosrc, provolatile::text, prosecdef, proconfig, proretset, prorettype = 'gis_core.async_job'::regtype
+              FROM pg_catalog.pg_proc WHERE oid = to_regprocedure(%s)
+            """,
+            (f"gis_core.{signature}",),
+        ).fetchone()
+    assert actual == (body, "v", False, None, False, True)
 
 
 def test_job_expiring_before_completion_update_is_rejected(postgis_repo: PostGISRepository) -> None:
@@ -2126,6 +2154,14 @@ def test_dataset_staging_and_in_memory_job_queue_edge_cases() -> None:
 
     with pytest.raises(ValueError, match="IDEMPOTENCY_PAYLOAD_CONFLICT"):
         q.enqueue("t1", "idem-1", "valuation", {"x": 2})
+
+    with pytest.raises(ValueError, match="IDEMPOTENCY_PAYLOAD_CONFLICT"):
+        q.enqueue("t1", "idem-1", "catchment", {"x": 1})
+
+    first_scope = q.enqueue("t1", "x:y", "valuation", {"x": 1})
+    second_scope = q.enqueue("t1:x", "y", "valuation", {"x": 1})
+    assert second_scope["job_id"] != first_scope["job_id"]
+    assert second_scope["tenant_id"] == "t1:x"
 
     with pytest.raises(KeyError):
         q.claim("job-missing")

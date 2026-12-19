@@ -26,6 +26,7 @@ from api.demo.fixtures_repo import (
     PiiShreddedError,
     load_reference_fixtures,
 )
+from api.engine import evaluate_valuation_case
 from api.repositories.postgis_repo import PiiErasurePendingError
 from api.security.pii_keys import KeyStoreUnavailable
 from api.security.principal import (
@@ -654,12 +655,16 @@ def test_postgis_export_http_failures_do_not_return_a_run(postgis_http: tuple[st
     denied = (403, {"error": "EXPORT_NOT_ENTITLED_OR_UNAPPROVED"})
     assert _http_call(url, "POST", path, bearer, {}) == denied
     repo.run_is_entitled.assert_not_called()
-    approved = {"run_id": "run-1", "status": "approved"}
+    approved = {**evaluate_valuation_case("tenant-mitsui-stamp"), "run_id": "run-1", "status": "approved"}
     repo.get_analysis_run.return_value = approved
     repo.run_is_entitled.return_value = False
     assert _http_call(url, "POST", path, bearer, {}) == denied
     repo.run_is_entitled.return_value = True
     assert _http_call(url, "POST", path, bearer, {}) == (200, {"format": "report", "run": approved})
+    repo.get_analysis_run.return_value = {**approved, "total_price_yen": float("nan")}
+    assert _http_call(url, "POST", path, bearer, {}) == (500, {"error": "RESPONSE_CONTRACT_VIOLATION"})
+    repo.get_analysis_run.return_value = {**approved, "total_price_yen": "invalid"}
+    assert _http_call(url, "POST", path, bearer, {}) == (500, {"error": "RESPONSE_CONTRACT_VIOLATION"})
 
 
 def test_postgis_pii_http_failures_do_not_return_cleartext(postgis_http: tuple[str, Mock]) -> None:

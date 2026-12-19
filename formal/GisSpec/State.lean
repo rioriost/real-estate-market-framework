@@ -60,6 +60,32 @@ def selectEligibleSales
     (sales : List SaleCandidate) : List SaleCandidate :=
   sales.filter (isEligibleSale reqTenant subjectZone radiusM clk)
 
+/-- Outcomes of the shipped evaluator's comparisons, before choosing an exclusion reason. -/
+structure ComparableFailures where
+  outsideRadius : Bool
+  zoneMismatch : Bool
+  landTypeMismatch : Bool
+  midTransaction : Bool
+  txAfterAsOf : Bool
+  publishedAfterKnownAt : Bool
+  lowPrecision : Bool
+  nonPositivePrice : Bool
+
+/-- The earliest applicable exclusion wins. No exclusion means the record is adopted. -/
+def comparableDecision (f : ComparableFailures) : Bool × String :=
+  let exclusions := [
+    (f.outsideRadius, "EXCLUDED_OUTSIDE_RADIUS"),
+    (f.zoneMismatch, "EXCLUDED_ZONE_MISMATCH"),
+    (f.landTypeMismatch, "EXCLUDED_LAND_TYPE_MISMATCH"),
+    (f.midTransaction, "EXCLUDED_MID_TRANSACTION"),
+    (f.txAfterAsOf, "EXCLUDED_TX_AFTER_AS_OF"),
+    (f.publishedAfterKnownAt, "EXCLUDED_PUBLISHED_AFTER_KNOWN_AT"),
+    (f.lowPrecision, "EXCLUDED_LOW_PRECISION"),
+    (f.nonPositivePrice, "EXCLUDED_NON_POSITIVE_PRICE")]
+  match exclusions.find? Prod.fst with
+  | some (_, reason) => (false, reason)
+  | none => (true, "ADOPTED")
+
 /-- Outcome of a comparable-sales land valuation run. -/
 inductive ValuationOutcome where
   | insufficientEvidence
@@ -185,6 +211,35 @@ def publishKAnonymousStat (sampleCount : Nat) (medianPrice : Nat) : Option Nat :
 /-- Lease-fenced async worker commit gate (`GIS-11`): accepts completion iff worker fence token matches current job fence token. -/
 def canCommitFencedJob (currentFenceToken workerFenceToken : Nat) : Bool :=
   decide (0 < currentFenceToken) && decide (workerFenceToken = currentFenceToken)
+
+/-- Job lease fields after decoding DB NULLs and normalizing timestamps to a common order. -/
+structure RuntimeJobLease where
+  status : String
+  attempt : Option String
+  deadline : Option Int
+
+def RuntimeJobLease.matchesAttempt (lease : RuntimeJobLease) (provided : Option String) : Bool :=
+  match provided with
+  | none => false
+  | some token => decide (lease.attempt = some token)
+
+def RuntimeJobLease.liveAt (lease : RuntimeJobLease) (now : Int) : Bool :=
+  match lease.deadline with
+  | none => false
+  | some deadline => decide (now < deadline)
+
+def RuntimeJobLease.completionAllowed (lease : RuntimeJobLease) (token : String) (now : Int) : Prop :=
+  lease.status = "running" ∧ lease.attempt = some token ∧
+    ∃ deadline, lease.deadline = some deadline ∧ now < deadline
+
+/-- Identifiers for the stored request payload and kind, after backend-specific decoding. -/
+structure JobRequestIdentity where
+  kind : Option String
+  payload : Option String
+  deriving DecidableEq
+
+inductive JobEnqueueOutcome where
+  | insert | replay | conflict
 
 /-- Dataset staging release lifecycle (`GIS-12`). -/
 inductive ReleaseStage where

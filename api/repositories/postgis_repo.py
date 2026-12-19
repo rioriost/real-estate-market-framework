@@ -392,6 +392,8 @@ class PostGISRepository:
                 "owner_name_masked": str(r[13]),
                 "adopted": bool(r[14]),
                 "reason_code": str(r[15]),
+                # The SQL CASE tests ST_DWithin first, independent of the other exclusions.
+                "outside_radius": r[15] == "EXCLUDED_OUTSIDE_RADIUS",
             }
             for r in rows
         ]

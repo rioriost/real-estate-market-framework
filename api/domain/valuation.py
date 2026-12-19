@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import date
 from typing import Any
 
@@ -141,16 +142,25 @@ def evaluate_valuation_records(
 
     for s in sales_records:
         dist = float(s["distance_m"])
-        adj_unit = round(float(s["base_unit_man_yen"]) * float(s["time_adj_factor"]), 4)
+        base_unit = float(s["base_unit_man_yen"])
+        adjustment_factor = float(s["time_adj_factor"])
+        adj_unit = round(base_unit * adjustment_factor, 4)
+        if not all(math.isfinite(value) for value in (dist, base_unit, adjustment_factor, adj_unit)):
+            raise ValueError("INVALID_COMPARABLE_NUMERIC_VALUES")
+        # PostGIS checks the underlying geography before rounding the displayed distance.
+        outside_radius = s.get("outside_radius", dist > radius_m)
         tx_start_dt = parse_iso_date(s.get("tx_start_date") or s["tx_end_date"])
         tx_end_dt = parse_iso_date(s["tx_end_date"])
         pub_dt = parse_iso_date(s["published_at"])
         precision = str(s.get("precision_level", "verified_point"))
 
-        if dist > radius_m:
+        if outside_radius:
             adopted = False
             reason_code = "EXCLUDED_OUTSIDE_RADIUS"
-            reason = f"検索半径外（{int(dist)}m > {int(radius_m)}m）"
+            reason = (
+                f"検索半径外（{int(dist)}m > {int(radius_m)}m）" if dist > radius_m
+                else f"検索半径外（測地距離が検索半径 {radius_m:g}m を超過）"
+            )
         elif s["zone_category"] != zone_category:
             adopted = False
             reason_code = "EXCLUDED_ZONE_MISMATCH"
@@ -182,7 +192,7 @@ def evaluate_valuation_records(
         else:
             adopted = True
             reason_code = "ADOPTED"
-            reason = f"採用（距離 {int(dist)}m・同一住宅圏・時点修正 {float(s['time_adj_factor']):.2f}）"
+            reason = f"採用（距離 {int(dist)}m・同一住宅圏・時点修正 {adjustment_factor:.2f}）"
             adopted_units.append(adj_unit)
             adopted_ids.append(str(s["sale_id"]))
 
@@ -198,8 +208,8 @@ def evaluate_valuation_records(
                 "land_type": str(s["land_type"]),
                 "tx_end_date": tx_end_dt.isoformat(),
                 "published_at": pub_dt.isoformat(),
-                "base_unit_man_yen": float(s["base_unit_man_yen"]),
-                "time_adj_factor": float(s["time_adj_factor"]),
+                "base_unit_man_yen": base_unit,
+                "time_adj_factor": adjustment_factor,
                 "adjusted_unit_man_yen": adj_unit,
                 "adopted": adopted,
                 "reason_code": reason_code,

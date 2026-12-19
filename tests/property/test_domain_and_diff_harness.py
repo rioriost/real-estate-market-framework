@@ -104,8 +104,10 @@ def test_valuation_domain_and_ai_guardrails() -> None:
     assert reason_codes["EX_NEG_PRICE"] == "EXCLUDED_NON_POSITIVE_PRICE"
 
     # Grounded narrative deterministic formatting
+    valuation_before_narration = deepcopy(val)
     nar = generate_grounded_narrative(val)
     assert nar["llm_numeric_mutation_allowed"] is False
+    assert val == valuation_before_narration
 
     # NL-to-DSL translation branches
     dsl1 = translate_nl_to_dsl("半径800mの工業地で更地を検索")

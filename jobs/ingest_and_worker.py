@@ -363,7 +363,7 @@ class LeaseFencedJobQueue:
     def __init__(self, dsn: str | None = None) -> None:
         self.dsn = _normalize_pg_dsn(dsn)
         self.jobs_by_id: dict[str, dict[str, Any]] = {}
-        self.idempotency_index: dict[str, str] = {}
+        self.idempotency_index: dict[tuple[str, str], str] = {}
 
     def enqueue(
         self,
@@ -409,12 +409,12 @@ class LeaseFencedJobQueue:
                     "result": row[10],
                 }
 
-        composite_key = f"{tenant_id}:{idempotency_key}"
+        composite_key = (tenant_id, idempotency_key)
         if composite_key in self.idempotency_index:
             existing = self.jobs_by_id[self.idempotency_index[composite_key]]
-            if existing["payload_sha256"] != payload_sha256:
+            if existing["payload_sha256"] != payload_sha256 or existing["job_kind"] != job_kind:
                 raise ValueError(
-                    f"IDEMPOTENCY_PAYLOAD_CONFLICT: idempotency_key {idempotency_key} already registered with different payload hash"
+                    f"IDEMPOTENCY_PAYLOAD_CONFLICT: idempotency_key {idempotency_key} already registered for a different request"
                 )
             return existing
 

@@ -2,7 +2,7 @@
 """
 Canonical Quality Gates & Release Evidence Runner (P5-GATE / P6-TLA).
 Executes real verification gates (no simulated PASS stubs):
-  1. Lean 4 Formal Proofs (20 required compiled theorems, approved standard axioms only)
+  1. Lean 4 Formal Proofs and required runtime implementation coverage
   2. TLA+ State Machine Verification using TLC
   3. Static Analysis & Security (Ruff, Pyright, Bandit, SQLFluff)
   4. Bicep -> ARM JSON AST Structural Validation (az bicep build)
@@ -25,7 +25,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Any, Literal
 from xml.etree import ElementTree
@@ -34,6 +34,8 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from tests.security import formal_release_coverage
+from tests.security import lean_runtime_coverage as lean_coverage
 from tests.security.postgis_preflight import REQUIRED_DB_ENV, verify_postgis_environment
 from tests.source_fingerprint import source_fingerprint
 
@@ -124,6 +126,13 @@ def _capture_source() -> tuple[Status, SourceSnapshot | None, list[str]]:
     return "PASS", SourceSnapshot(sha, bool(worktree.strip()), fingerprint), []
 
 
+def _audited_proof_set(audited: Any, expected: Iterable[str]) -> bool:
+    return isinstance(audited, dict) and audited.keys() == frozenset(expected) and all(
+        isinstance(axioms, list) and all(axiom in ("propext", "Quot.sound") for axiom in axioms)
+        for axioms in audited.values()
+    )
+
+
 def verify_lean4_proofs() -> dict[str, Any]:
     gate = "lean4_formal_proofs"
     formal_dir = ROOT_DIR / "formal"
@@ -135,7 +144,6 @@ def verify_lean4_proofs() -> dict[str, Any]:
             "elapsed_sec": elapsed,
             "error": err or out,
         }
-
     lean_files = sorted((formal_dir / "GisSpec").glob("*.lean"))
     forbidden_hits: list[str] = []
     forbidden_re = re.compile(r"\b(sorry|admit|axiom)\b")
@@ -167,6 +175,116 @@ def verify_lean4_proofs() -> dict[str, Any]:
         "theorem_count": len(proofs),
         "theorems": sorted(proofs),
         "proof_axioms": proofs,
+    }
+
+
+def verify_lean4_implementation(
+    seeds: int, proofs: dict[str, Any], database_gates: list[dict[str, Any]],
+) -> dict[str, Any]:
+    gate = "lean4_implementation_coverage"
+    if proofs["status"] != "PASS":
+        return {"gate": gate, "status": "BLOCKED", "error": "Required Lean model proofs did not pass"}
+    if set(proofs.get("theorems", ())) != lean_coverage.WITNESSES.keys():
+        return {"gate": gate, "status": "FAIL", "error": "Compiled Lean theorems and runtime witness mapping do not match"}
+
+    evidence: dict[str, Any] = {"gate": gate, "runtime_witnesses": lean_coverage.WITNESSES}
+    formal = ROOT_DIR / "formal"
+    try:
+        with tempfile.TemporaryDirectory(prefix="gis-lean-implementation-") as directory:
+            target = Path(directory) / "VerifyRuntime.lean"
+            target.write_text(lean_coverage.render_implementation_proof(ROOT_DIR), encoding="utf-8")
+            status, out, err, elapsed = _run_cmd(["lake", "env", "lean", f"--root={directory}", str(target)], cwd=formal)
+        evidence["elapsed_sec"] = elapsed
+        if status != "PASS":
+            return {**evidence, "status": status, "error": (out + err).strip()}
+        audited = json.loads(out)
+        if not _audited_proof_set(audited, lean_coverage.IMPLEMENTATION_PROOF_SOURCES):
+            raise ValueError("Missing or unapproved Lean implementation proof evidence")
+        evidence["proved_python_fragments"] = audited
+        evidence["proof_sources"] = {
+            theorem: (source,) for theorem, source in lean_coverage.IMPLEMENTATION_PROOF_SOURCES.items()
+        }
+        oracle = formal / ".lake" / "build" / "bin" / "gis-oracle"
+        status, out, err, elapsed = _run_cmd([str(oracle), "--runtime-valuation-batch", str(seeds)])
+        evidence["elapsed_sec"] = round(evidence["elapsed_sec"] + elapsed, 3)
+        if status != "PASS":
+            return {**evidence, "status": status, "error": err.strip() or "Lean runtime valuation oracle failed"}
+        evidence["valuation_cases"] = lean_coverage.runtime_valuation_cases(json.loads(out), seeds)
+    except (OSError, SyntaxError, ValueError, TypeError, KeyError) as error:
+        return {**evidence, "status": "FAIL", "error": f"Lean implementation verification: {error}"}
+
+    observed = {result["gate"]: result for result in database_gates}
+    required_gates = ("postgis_runtime_and_pytest", lean_coverage.FABRIC_SQL)
+    missing = sorted(lean_coverage.PYTEST_WITNESSES.difference(
+        observed.get(required_gates[0], {}).get("lean_runtime_tests_passed", []),
+    ))
+    evidence["missing_runtime_tests"] = missing
+    failed = [name for name in required_gates if observed.get(name, {}).get("status") != "PASS"]
+    if failed:
+        return {**evidence, "status": "BLOCKED", "error": f"Required implementation gates did not pass: {', '.join(failed)}"}
+    if missing:
+        return {**evidence, "status": "FAIL", "error": "Missing, skipped, failed or duplicate Lean runtime witnesses"}
+    return {**evidence, "status": "PASS"}
+
+
+def verify_lean_source_artifact(artifact: formal_release_coverage.LeanSourceArtifact) -> dict[str, Any]:
+    evidence: dict[str, Any] = {"gate": artifact.gate}
+    try:
+        with tempfile.TemporaryDirectory(prefix="gis-lean-source-") as directory:
+            target = Path(directory) / "VerifyRuntime.lean"
+            target.write_text(artifact.render(ROOT_DIR), encoding="utf-8")
+            status, out, err, elapsed = _run_cmd(
+                ["lake", "env", "lean", f"--root={directory}", str(target)], cwd=ROOT_DIR / "formal",
+            )
+        evidence["elapsed_sec"] = elapsed
+        if status != "PASS":
+            return {**evidence, "status": status, "error": (out + err).strip()}
+        audited = json.loads(out)
+        if not _audited_proof_set(audited, artifact.proof_sources):
+            raise ValueError("Missing or unapproved Lean implementation proof evidence")
+    except (OSError, SyntaxError, ValueError, TypeError, KeyError) as error:
+        return {**evidence, "status": "FAIL", "error": f"Lean implementation verification: {error}"}
+    return {
+        **evidence, "status": "PASS",
+        "proved_source_fragments": audited, "proof_sources": artifact.proof_sources,
+    }
+
+
+def verify_lean_artifact(artifact: formal_release_coverage.LeanArtifact) -> dict[str, Any]:
+    status, out, err, elapsed = _run_cmd(
+        ["lake", "env", "lean", artifact.verifier], cwd=ROOT_DIR / "formal",
+    )
+    evidence = {"gate": artifact.gate, "elapsed_sec": elapsed}
+    if status != "PASS":
+        return {**evidence, "status": status, "error": (out + err).strip()}
+    try:
+        report = json.loads(out)
+        if (
+            not isinstance(report, dict) or report.keys() != {"proof_axioms", "program"}
+            or not isinstance(report["program"], str)
+            or not _audited_proof_set(report["proof_axioms"], artifact.theorems)
+        ):
+            raise ValueError(f"Missing or unapproved Lean proof: {', '.join(artifact.theorems)}")
+        source = (ROOT_DIR / artifact.source).read_bytes()
+        region = artifact.read_program(ROOT_DIR) if artifact.read_program is not None else source
+        if artifact.start_at is not None:
+            marker = artifact.start_at.encode("utf-8")
+            if source.count(marker) != 1:
+                raise ValueError(f"Cannot locate a unique Lean proof fragment in {artifact.source}")
+            region = source[source.index(marker):]
+        if region != report["program"].encode("utf-8"):
+            raise ValueError(f"{artifact.source} differs from the complete program rendered from the proved Lean policy")
+    except (OSError, ValueError) as error:
+        return {**evidence, "status": "FAIL", "error": str(error)}
+    return {
+        **evidence, "status": "PASS",
+        "proved_artifact": {
+            "path": artifact.source, "sha256": sha256(source).hexdigest(), "proof_axioms": report["proof_axioms"],
+            **({"start_at": artifact.start_at, "fragment_sha256": sha256(region).hexdigest()}
+               if artifact.start_at is not None else {}),
+            **({"sources": artifact.program_sources, "bundle_sha256": sha256(region).hexdigest()}
+               if artifact.read_program is not None else {}),
+        },
     }
 
 
@@ -278,7 +396,7 @@ def verify_db_invariants(gate: str, dsn_env: str, script: str) -> dict[str, Any]
     return {"gate": gate, "status": status, "elapsed_sec": elapsed, "output": out + err}
 
 
-def _read_pytest_junit(junit: Path) -> tuple[int, bool, list[dict[str, str]]]:
+def _read_pytest_junit(junit: Path) -> tuple[int, bool, list[dict[str, str]], list[str]]:
     # Only parse the report generated by this pytest invocation in its private directory.
     root = ElementTree.parse(junit).getroot()  # noqa: S314
     suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
@@ -286,7 +404,8 @@ def _read_pytest_junit(junit: Path) -> tuple[int, bool, list[dict[str, str]]]:
         raise ValueError("Expected a pytest JUnit suite")
 
     skipped = 0
-    live_bff_results: list[bool] = []
+    bff = "tests.integration.test_postgis_and_jobs::test_bff_round_trip_uses_postgis"
+    required_cases: dict[str, list[bool]] = {name: [] for name in lean_coverage.PYTEST_WITNESSES | {bff}}
     failed_tests: list[dict[str, str]] = []
     for suite in suites:
         for case in suite.findall("testcase"):
@@ -298,9 +417,11 @@ def _read_pytest_junit(junit: Path) -> tuple[int, bool, list[dict[str, str]]]:
             for outcome in ("failure", "error"):
                 if outcome in outcomes:
                     failed_tests.append({"classname": classname, "name": name, "outcome": outcome})
-            if (classname, name) == ("tests.integration.test_postgis_and_jobs", "test_bff_round_trip_uses_postgis"):
-                live_bff_results.append(outcomes.isdisjoint({"skipped", "failure", "error"}))
-    return skipped, live_bff_results == [True], failed_tests
+            identity = f"{classname}::{name}"
+            if identity in required_cases:
+                required_cases[identity].append(outcomes.isdisjoint({"skipped", "failure", "error"}))
+    lean_passed = sorted(name for name in lean_coverage.PYTEST_WITNESSES if required_cases[name] == [True])
+    return skipped, required_cases[bff] == [True], failed_tests, lean_passed
 
 
 def verify_pytest_and_coverage() -> dict[str, Any]:
@@ -323,8 +444,9 @@ def verify_pytest_and_coverage() -> dict[str, Any]:
         skipped = None
         live_bff_passed = False
         failed_tests = None
+        lean_passed: list[str] = []
         try:
-            skipped, live_bff_passed, failed_tests = _read_pytest_junit(junit)
+            skipped, live_bff_passed, failed_tests, lean_passed = _read_pytest_junit(junit)
         except (OSError, ElementTree.ParseError, LookupError, ValueError):
             err += "\nThe pytest JUnit report is missing, unreadable, or invalid"
     if status == "PASS" and (skipped != 0 or not live_bff_passed or failed_tests):
@@ -344,6 +466,7 @@ def verify_pytest_and_coverage() -> dict[str, Any]:
         "total_coverage": total_cov,
         "skipped": skipped,
         "live_bff_postgis_passed": live_bff_passed,
+        "lean_runtime_tests_passed": lean_passed,
         "failed_tests": failed_tests,
         "output_tail": "\n".join((out + err).strip().splitlines()[-15:]),
     }
@@ -409,24 +532,46 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run canonical quality gates and emit release evidence.")
     parser.add_argument("--seeds", type=int, default=10000, help="Number of model seeds to compare")
     parser.add_argument("--output", type=str, default="", help="Optional path to write release-evidence.json")
+    parser.add_argument(
+        "--require-complete-formal-coverage", action="store_true",
+        help="Fail release verification unless all Lean-eligible specification and implementation obligations are proved",
+    )
     args = parser.parse_args()
     if args.seeds < 10000:
         parser.error("The release evidence gate requires at least 10,000 model seeds")
 
     github_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    enforce_formal_release = args.require_complete_formal_coverage or (
+        github_actions and os.environ.get("GITHUB_REF_TYPE") == "tag"
+    )
     github_sha = os.environ.get("GITHUB_SHA", "")
     expected_commit = github_sha if github_actions and COMMIT_SHA.fullmatch(github_sha) else None
     start_status, start_source, start_errors = _capture_source()
     database_environment = verify_postgis_environment()
+    proofs = verify_lean4_proofs()
+    database_gates = _verify_database_gates(database_environment)
+    implementation_proofs = verify_lean4_implementation(args.seeds, proofs, database_gates)
+    checked_artifacts = [verify_lean_artifact(artifact) for artifact in formal_release_coverage.LEAN_ARTIFACTS]
+    source_checks = tuple(verify_lean_source_artifact(artifact) for artifact in formal_release_coverage.LEAN_SOURCE_ARTIFACTS)
     gates = [
-        verify_lean4_proofs(),
+        proofs,
+        implementation_proofs,
+        *checked_artifacts,
+        *source_checks,
         verify_tla_workflow_model(),
         verify_static_analysis(),
         verify_bicep_ast(),
-        *_verify_database_gates(database_environment),
+        *database_gates,
         verify_diff_harness(args.seeds),
         verify_web_e2e(),
     ]
+    formal_release = (
+        formal_release_coverage.audit_obligations(
+            ROOT_DIR, model_proofs=proofs, implementation_proofs=implementation_proofs,
+            checked_artifacts=checked_artifacts, source_checks=source_checks,
+        )
+        if start_status == "PASS" else {"gate": formal_release_coverage.GATE}
+    )
     end_status, end_source, end_errors = _capture_source()
 
     cloud_deployment_gates = [
@@ -473,8 +618,13 @@ def main() -> int:
             source_status = "FAIL"
             source_errors.append("GitHub Actions evidence requires a clean checkout of GITHUB_SHA")
     overall_status = _overall_status([source_status, database_environment["status"], *(gate["status"] for gate in gates)])
+    if source_status != "PASS":
+        formal_release = {
+            "gate": formal_release_coverage.GATE, "status": "BLOCKED", "error": "Source provenance did not pass",
+        }
+    formal_release["enforced"] = enforce_formal_release
     evidence = {
-        "schema_version": "3.4.0",
+        "schema_version": "3.7.0",
         "commit_sha": start_source.commit_sha if start_source else None,
         "worktree_dirty": start_source.worktree_dirty if start_source else None,
         "source_provenance": {
@@ -487,6 +637,7 @@ def main() -> int:
         },
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "overall_local_ci_status": overall_status,
+        "formal_release_gate": formal_release,
         "production_release_status": "BLOCKED",
         "environment": {
             "python_version": sys.version.split()[0],
@@ -503,7 +654,7 @@ def main() -> int:
         out_path.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print(json.dumps(evidence, indent=2, ensure_ascii=False))
-    return 0 if overall_status == "PASS" else 1
+    return 0 if overall_status == "PASS" and (not enforce_formal_release or formal_release["status"] == "PASS") else 1
 
 
 if __name__ == "__main__":

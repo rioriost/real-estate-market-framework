@@ -3,6 +3,7 @@ name: GIS model, runtime, and release evidence
 on:
   push:
     branches: [main]
+    tags: ['**']
   pull_request:
 
 permissions:

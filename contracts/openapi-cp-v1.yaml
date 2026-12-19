@@ -5,7 +5,11 @@ info:
   description: >
     Catalog operations require a PLATFORM_ADMIN bearer role. Registering a
     tenant does not deploy Bicep or enable live Azure or Fabric resources.
-    /cp/v1/tenants is an alias.
+    /cp/v1/tenants is an alias. The optional x-demo-request overlay applies
+    only to the local demo. Overrides replace the corresponding production
+    field schema; effective fields describe runtime coercions and fallbacks,
+    not raw JSON input validation. If no required fields remain after applying
+    x-demo-request, the caller may omit the request body; the API treats it as {}.
 security: [{Bearer: []}]
 paths:
   /control-plane/v1/tenants:
@@ -13,9 +17,22 @@ paths:
       operationId: listTenants
       summary: List registered tenants and their configured isolation modes
       responses:
-        '200': {description: List of tenants}
+        '200':
+          description: List of tenants
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tenants, default_isolation_mode, selectable_isolation_modes]
+                additionalProperties: false
+                properties:
+                  tenants: {type: array, items: {$ref: '#/components/schemas/Tenant'}}
+                  default_isolation_mode: {const: DEPLOYMENT_STAMP}
+                  selectable_isolation_modes: {const: [DEPLOYMENT_STAMP, SHARED_RLS]}
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
         '403': {$ref: '#/components/responses/PlatformForbidden'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503':
           description: Catalog database is not configured or unavailable
           content:
@@ -37,17 +54,31 @@ paths:
                 tenant_id: {type: string, pattern: '\S'}
                 display_name: {type: string, pattern: '\S'}
                 isolation_mode: {type: string, enum: [DEPLOYMENT_STAMP, SHARED_RLS], default: DEPLOYMENT_STAMP}
-                fabric_mirror_enabled: {type: boolean, default: false, description: Catalog preference, not verified mirroring status}
+                fabric_mirror_enabled: {type: boolean, default: false, description: 'Catalog preference, not verified mirroring status'}
+      x-demo-request:
+        overrides:
+          fabric_mirror_enabled: {type: boolean, default: true}
+        effective:
+          region: {coercion: truthy-python-str, default: japaneast}
+          allowed_regions:
+            coercion: truthy-python-list
+            default: ['13101', '13102']
+            rejected: INVALID_DEMO_ALLOWED_REGIONS
+            description: Falsy input selects the default; arrays, strings and objects retain Python list conversion. Truthy noniterables are rejected.
       responses:
-        '201': {description: Catalog registration succeeded}
+        '201':
+          description: Catalog registration succeeded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisteredTenant'}
         '400':
-          description: Invalid JSON, tenant ID, display name, isolation mode, or Fabric catalog preference
+          description: Invalid JSON, tenant ID, display name, isolation mode, Fabric catalog preference or demo regions
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
                 properties:
-                  error: {enum: [INVALID_JSON_PAYLOAD, TENANT_ID_AND_DISPLAY_NAME_REQUIRED, INVALID_ISOLATION_MODE, INVALID_FABRIC_PREFERENCE]}
+                  error: {enum: [INVALID_JSON_PAYLOAD, TENANT_ID_AND_DISPLAY_NAME_REQUIRED, INVALID_ISOLATION_MODE, INVALID_FABRIC_PREFERENCE, INVALID_DEMO_ALLOWED_REGIONS]}
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
         '403': {$ref: '#/components/responses/PlatformForbidden'}
         '413':
@@ -57,15 +88,46 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
                 properties: {error: {const: PAYLOAD_TOO_LARGE}}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503':
           description: Database is not configured or the separate platform database could not register the tenant
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-                properties: {error: {enum: [DATABASE_NOT_CONFIGURED, TENANT_REGISTRATION_UNAVAILABLE]}}
+                properties: {error: {enum: [DATABASE_NOT_CONFIGURED, DATABASE_UNAVAILABLE, TENANT_REGISTRATION_UNAVAILABLE]}}
 components:
   schemas:
+    Tenant:
+      type: object
+      required: [tenant_id, display_name, isolation_mode, fabric_mirror_enabled]
+      properties:
+        tenant_id: {type: string}
+        display_name: {type: string}
+        isolation_mode: {enum: [DEPLOYMENT_STAMP, SHARED_RLS]}
+        fabric_mirror_enabled: {type: boolean}
+        horizondb_endpoint: {type: [string, 'null']}
+        storage_account: {type: [string, 'null']}
+        key_vault_uri: {type: [string, 'null']}
+        region: {type: string, description: Demo only}
+        allowed_regions: {type: array, description: Demo only}
+        max_zoom: {type: integer, minimum: 0, maximum: 22, description: Demo only}
+        stamp_endpoints:
+          type: object
+          description: Demo only
+          properties:
+            horizondb_host: {type: string}
+            read_replica_host: {type: string}
+            storage_account: {type: string}
+            key_vault_uri: {type: string}
+    RegisteredTenant:
+      $ref: '#/components/schemas/Tenant'
+      anyOf:
+        - required: [provisioning_status]
+          properties:
+            provisioning_status: {const: catalog_only}
+        - required: [region, allowed_regions, max_zoom, stamp_endpoints]
     Error:
       type: object
       required: [error]
@@ -75,6 +137,13 @@ components:
         message: {type: string}
         ready: {const: false, description: Included when the backend is not configured}
   responses:
+    ResponseContractViolation:
+      description: The server could not serialize a conforming JSON success response
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: RESPONSE_CONTRACT_VIOLATION}}
     AuthenticationRequired:
       description: Missing or invalid bearer JWT
       content:
@@ -91,5 +160,12 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
             properties: {error: {enum: [ROLE_FORBIDDEN, PRINCIPAL_CLAIM_MISMATCH]}}
+    UpstreamUnavailable:
+      description: The BFF could not reach the API or read its response
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: UPSTREAM_UNAVAILABLE}}
   securitySchemes:
     Bearer: {type: http, scheme: bearer, bearerFormat: JWT}

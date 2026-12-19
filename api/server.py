@@ -34,6 +34,7 @@ if str(ROOT_DIR) not in sys.path:
 from api.demo.fixtures_repo import DEMO_FIXTURES_REPO, PiiShreddedError
 from api.engine import evaluate_valuation_case, translate_nl_to_dsl
 from api.repositories.postgis_repo import PiiErasurePendingError, PostgisRepository
+from api.response_contract import response_validators
 from api.security.pii_keys import KeyStoreUnavailable
 from api.security.principal import (
     Principal,
@@ -42,7 +43,17 @@ from api.security.principal import (
     demo_enabled,
     validate_production_auth,
 )
-from routing.isochrone_engine import compute_catchment_grid
+from routing.isochrone_engine import DEFAULT_POPULATIONS, compute_catchment_grid
+
+_SCHEMA_WHITESPACE = frozenset((
+    0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, *range(0x2000, 0x200B),
+    0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF,
+))
+
+
+def _schema_nonblank(value: str) -> bool:
+    """Keep Python's trim check and also enforce the OpenAPI ECMAScript nonspace test."""
+    return bool(value.strip()) and any(ord(character) not in _SCHEMA_WHITESPACE for character in value)
 
 
 def get_postgis_repository() -> PostgisRepository | None:
@@ -69,6 +80,21 @@ class GisApiHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_json_bytes(status_code, body)
+
+    def _send_checked_json(self, operation: str, status_code: int, payload: dict[str, Any]) -> None:
+        validator = response_validators().get((operation, status_code))
+        try:
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, OverflowError):
+            body = None
+        if validator is None or body is None or not validator.is_valid(json.loads(body)):
+            self.log_error("JSON response violates the contract: %s", operation)
+            self._send_json(500, {"error": "RESPONSE_CONTRACT_VIOLATION"})
+            return
+        self._send_json_bytes(status_code, body)
+
+    def _send_json_bytes(self, status_code: int, body: bytes) -> None:
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -114,7 +140,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         try:
             self._get()
-        except psycopg.Error as exc:
+        except (psycopg.Error, RuntimeError) as exc:
             self.log_error("PostGIS read failed: %s", type(exc).__name__)
             self._send_json(503, {"error": "DATABASE_UNAVAILABLE"})
 
@@ -168,7 +194,8 @@ class GisApiHandler(BaseHTTPRequestHandler):
                 if pg_repo is not None
                 else DEMO_FIXTURES_REPO.list_tenants()
             )
-            self._send_json(
+            self._send_checked_json(
+                "listTenants",
                 200,
                 {
                     "default_isolation_mode": "DEPLOYMENT_STAMP",
@@ -189,9 +216,10 @@ class GisApiHandler(BaseHTTPRequestHandler):
                 return
             if pg_repo is not None:
                 logs = pg_repo.get_audit_logs(principal.tenant_id)
-                self._send_json(200, logs)
+                self._send_checked_json("listTenantAudit", 200, logs)
             else:
-                self._send_json(
+                self._send_checked_json(
+                    "listTenantAudit",
                     200,
                     {
                         "reviews": [r for r in DEMO_FIXTURES_REPO.reviews if not principal.tenant_id or r["tenant_id"] == principal.tenant_id],
@@ -211,10 +239,13 @@ class GisApiHandler(BaseHTTPRequestHandler):
             ):
                 self._send_json(404, {"error": "RUN_NOT_FOUND"})
                 return
-            self._send_json(200, run if len(parts) == 3 else {
-                "run_id": parts[2], "release_id": run.get("release_id"),
-                "evidence": run.get("evidence", run.get("cells", [])),
-            })
+            if len(parts) == 3:
+                self._send_checked_json("getRun", 200, run)
+            else:
+                self._send_checked_json("getRunEvidence", 200, {
+                    "run_id": parts[2], "release_id": run.get("release_id"),
+                    "evidence": run.get("evidence", run.get("cells", [])),
+                })
             return
 
         if parts[:2] == ["v1", "tiles"] and len(parts) == 6 and parts[5].endswith(".mvt"):
@@ -249,7 +280,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             self._post()
-        except psycopg.Error as exc:
+        except (psycopg.Error, RuntimeError) as exc:
             self.log_error("PostGIS write failed: %s", type(exc).__name__)
             self._send_json(503, {"error": "DATABASE_UNAVAILABLE"})
 
@@ -280,7 +311,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "INVALID_ISOLATION_MODE"})
                 return
             new_id, display_name = body.get("tenant_id"), body.get("display_name")
-            if not isinstance(new_id, str) or not new_id.strip() or not isinstance(display_name, str) or not display_name.strip():
+            if not isinstance(new_id, str) or not _schema_nonblank(new_id) or not isinstance(display_name, str) or not _schema_nonblank(display_name):
                 self._send_json(400, {"error": "TENANT_ID_AND_DISPLAY_NAME_REQUIRED"})
                 return
             new_id = new_id.strip()
@@ -300,15 +331,20 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     self._send_json(503, {"error": "TENANT_REGISTRATION_UNAVAILABLE"})
                     return
             else:
+                try:
+                    allowed_regions = list(body.get("allowed_regions") or ["13101", "13102"])
+                except TypeError:
+                    self._send_json(400, {"error": "INVALID_DEMO_ALLOWED_REGIONS"})
+                    return
                 record = DEMO_FIXTURES_REPO.provision_tenant(
                     tenant_id=new_id,
                     display_name=display_name,
                     isolation_mode=mode,
                     region=str(body.get("region") or "japaneast"),
-                    allowed_regions=list(body.get("allowed_regions") or ["13101", "13102"]),
+                    allowed_regions=allowed_regions,
                     fabric_mirror_enabled=fabric_mirror_enabled,
                 )
-            self._send_json(201, record)
+            self._send_checked_json("registerTenant", 201, record)
             return
 
         # Authenticate principal and enforce fail-closed tenant binding on /v1/* endpoints
@@ -336,7 +372,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     if (
                         zone_category not in ("residential", "commercial", "industrial")
                         or land_type not in ("vacant_land", "land_with_building")
-                        or not isinstance(release_id, str) or not release_id.strip()
+                        or not isinstance(release_id, str) or not _schema_nonblank(release_id)
                     ):
                         raise ValueError("Invalid category or release")
                 except (ValueError, OverflowError):
@@ -346,7 +382,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                 try:
                     if pg_repo is not None:
                         subject = body.get("subject_site_id")
-                        if not isinstance(subject, str) or not subject.strip():
+                        if not isinstance(subject, str) or not _schema_nonblank(subject):
                             self._send_json(400, {"error": "SUBJECT_SITE_REQUIRED"})
                             return
                         res = pg_repo.run_valuation(
@@ -376,7 +412,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     return
                 if pg_repo is None:
                     DEMO_FIXTURES_REPO.save_run(res)
-                self._send_json(200, res)
+                self._send_checked_json("createValuationRun", 200, res)
                 return
 
             if parsed.path in ("/v1/catchments", "/v1/catchments/runs"):
@@ -414,22 +450,50 @@ class GisApiHandler(BaseHTTPRequestHandler):
                             interpolation_mode=interpolation_mode, idempotency_key=self.headers.get("Idempotency-Key"),
                         )
                     except LookupError as exc:
-                        self._send_json(404, {"error": str(exc)})
+                        code = str(exc)
+                        if code not in {
+                            "CATCHMENT_RELEASE_NOT_SPECIFIED_OR_PUBLISHED", "STORE_SITE_NOT_FOUND_OR_NOT_ENTITLED",
+                            "MESH_RELEASE_HAS_NO_ENTITLED_CELLS", "ROAD_RELEASE_HAS_NO_ENTITLED_EDGES",
+                            "ANALYSIS_RUN_NOT_ENTITLED",
+                        }:
+                            code = "STORE_SITE_NOT_FOUND_OR_NOT_ENTITLED"
+                        self._send_json(404, {"error": code})
                         return
                     except ValueError as exc:
-                        self._send_json(409 if str(exc) == "IDEMPOTENCY_PAYLOAD_MISMATCH" else 400, {"error": str(exc)})
+                        code = str(exc)
+                        if code == "IDEMPOTENCY_PAYLOAD_MISMATCH":
+                            self._send_json(409, {"error": code})
+                        else:
+                            if code not in {
+                                "INVALID_CATCHMENT_PARAMETERS", "CATCHMENT_SITES_MUST_SHARE_REGION",
+                                "INVALID_STORE_GEOMETRY", "INVALID_ROAD_GEOMETRY", "INCONSISTENT_ROAD_TOPOLOGY",
+                                "STORE_NOT_REACHABLE_FROM_ROAD_NETWORK", "UNSUPPORTED_GEOMETRY_MODE",
+                                "INVALID_CATCHMENT_POPULATION",
+                            }:
+                                code = "INVALID_CATCHMENT_PARAMETERS"
+                            self._send_json(400, {"error": code})
                         return
                 else:
-                    store_a = tuple(body.get("store_a", [3, 3]))
-                    store_b = tuple(body.get("store_b", [1, 5]))
-                    res = compute_catchment_grid(
-                        cutoff_minutes=cutoff,
-                        store_a=(int(store_a[0]), int(store_a[1])),
-                        store_b=(int(store_b[0]), int(store_b[1])),
-                        bridge_open=bridge_open,
-                        geometry_mode=geometry_mode,
-                        interpolation_mode=interpolation_mode,
-                    )
+                    try:
+                        store_a = tuple(body.get("store_a", [3, 3]))
+                        store_b = tuple(body.get("store_b", [1, 5]))
+                        coordinates = [(int(store[0]), int(store[1])) for store in (store_a, store_b)]
+                        if any(
+                            not (0 <= row < len(DEFAULT_POPULATIONS) and 0 <= col < len(DEFAULT_POPULATIONS[0]))
+                            for row, col in coordinates
+                        ):
+                            raise ValueError("INVALID_CATCHMENT_PARAMETERS")
+                        res = compute_catchment_grid(
+                            cutoff_minutes=cutoff,
+                            store_a=coordinates[0],
+                            store_b=coordinates[1],
+                            bridge_open=bridge_open,
+                            geometry_mode=geometry_mode,
+                            interpolation_mode=interpolation_mode,
+                        )
+                    except (ValueError, TypeError, IndexError, OverflowError):
+                        self._send_json(400, {"error": "INVALID_CATCHMENT_PARAMETERS"})
+                        return
                     res["tenant_id"] = tenant_id
                     res["created_by"] = created_by
                     res["status"] = "completed"
@@ -437,7 +501,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                         f"cat-{cutoff}m-{'bridge' if bridge_open else 'nobridge'}-{geometry_mode}"
                     )
                     DEMO_FIXTURES_REPO.save_run(res)
-                self._send_json(200, res)
+                self._send_checked_json("createCatchmentRun", 200, res)
                 return
 
             parts = parsed.path.strip("/").split("/")
@@ -456,7 +520,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                 if run["status"] != "approved" or not pg_repo.run_is_entitled(tenant_id, run, "export"):
                     self._send_json(403, {"error": "EXPORT_NOT_ENTITLED_OR_UNAPPROVED"})
                     return
-                self._send_json(200, {"format": "report", "run": run})
+                self._send_checked_json("exportRun", 200, {"format": "report", "run": run})
                 return
 
             if run_action == "reviews":
@@ -495,7 +559,16 @@ class GisApiHandler(BaseHTTPRequestHandler):
                         )
                         return
                     except PermissionError as exc:
-                        err_code = str(exc) or "SOD_SELF_APPROVAL_FORBIDDEN"
+                        err_code = str(exc)
+                        if err_code == "REVIEW_ROLE_FORBIDDEN":
+                            self._send_json(403, {"error": err_code})
+                            return
+                        if err_code not in {
+                            "SOD_SELF_APPROVAL_FORBIDDEN", "RUN_ALREADY_REVIEWED", "UNFROZEN_RELEASE_REVIEW_FORBIDDEN",
+                        }:
+                            self.log_error("Review failed: %s", type(exc).__name__)
+                            self._send_json(503, {"error": "DATABASE_UNAVAILABLE"})
+                            return
                         self._send_json(
                             409,
                             {
@@ -504,7 +577,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                             },
                         )
                         return
-                    self._send_json(200, review_entry)
+                    self._send_checked_json("reviewRun", 200, review_entry)
                     return
 
                 # Server-side lookup of persisted run in DemoFixturesRepository (GIS-02)
@@ -565,7 +638,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                 }
                 DEMO_FIXTURES_REPO.reviews.append(review_entry)
                 run_obj["status"] = decision
-                self._send_json(200, review_entry)
+                self._send_checked_json("reviewRun", 200, review_entry)
                 return
 
             if parsed.path == "/v1/pii/decrypt":
@@ -583,7 +656,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     return
 
                 parcel_id = body.get("parcel_pseudo_id", "parcel-p-001" if pg_repo is None else None)
-                if not isinstance(parcel_id, str) or not parcel_id.strip():
+                if not isinstance(parcel_id, str) or not _schema_nonblank(parcel_id):
                     self._send_json(400, {"error": "PARCEL_ID_REQUIRED"})
                     return
                 try:
@@ -627,7 +700,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     self._send_json(503, {"error": "PII_UNAVAILABLE"})
                     return
 
-                self._send_json(200, decrypted)
+                self._send_checked_json("decryptPii", 200, decrypted)
                 return
 
             if parsed.path == "/v1/pii/shred":
@@ -651,7 +724,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
 
                 parcel_id = body.get("parcel_pseudo_id", "parcel-p-001" if pg_repo is None else None)
                 shred_reason = body.get("reason", "GDPR/APPI 削除請求に基づく暗号学的消去" if pg_repo is None else None)
-                if not isinstance(parcel_id, str) or not parcel_id.strip() or not isinstance(shred_reason, str) or len(shred_reason.strip()) < 5:
+                if not isinstance(parcel_id, str) or not _schema_nonblank(parcel_id) or not isinstance(shred_reason, str) or len(shred_reason.strip()) < 5:
                     self._send_json(400, {"error": "PARCEL_ID_AND_ERASURE_REASON_REQUIRED"})
                     return
                 try:
@@ -686,11 +759,15 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     self._send_json(503, {"error": "PII_UNAVAILABLE"})
                     return
 
-                self._send_json(200, shred_res)
+                self._send_checked_json("shredPii", 200, shred_res)
                 return
 
             if parsed.path == "/v1/ai/nl-filter":
-                self._send_json(200, translate_nl_to_dsl(str(body.get("query_text", ""))))
+                query_text = body.get("query_text", "")
+                if not isinstance(query_text, str):
+                    self._send_json(400, {"error": "INVALID_NL_QUERY_TEXT"})
+                    return
+                self._send_checked_json("parseNaturalLanguageFilter", 200, translate_nl_to_dsl(query_text))
                 return
 
         self._send_json(404, {"error": "NOT_FOUND", "path": parsed.path})
@@ -698,6 +775,7 @@ class GisApiHandler(BaseHTTPRequestHandler):
 
 def create_api_server(host: str = "127.0.0.1", port: int = 8080) -> HTTPServer:
     get_postgis_repository()
+    response_validators()
     return ThreadingHTTPServer((host, port), GisApiHandler)
 
 
