@@ -126,10 +126,10 @@ jobs:
           fi
           printf '%s  %s\n' b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7 "$jar" | sha256sum --check
           printf 'TLA_TOOLS_JAR=%s\n' "$jar" >> "$GITHUB_ENV"
-      - name: Run release gates and emit SHA-scoped evidence
+      - name: Run strict release gates and emit SHA-scoped evidence
         run: |
           az bicep install
-          python3 tests/security/run_quality_gates.py --output "$RUNNER_TEMP/release-evidence.json"
+          python3 tests/security/run_quality_gates.py --require-complete-formal-coverage --output "$RUNNER_TEMP/release-evidence.json"
       - name: Upload evidence for this commit
         if: always()
         uses: actions/upload-artifact@v4
