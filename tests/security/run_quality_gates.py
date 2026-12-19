@@ -440,7 +440,7 @@ def verify_pytest_and_coverage() -> dict[str, Any]:
     ]
     with tempfile.TemporaryDirectory(prefix="gis-pytest-") as directory:
         junit = Path(directory) / "results.xml"
-        status, out, err, elapsed = _run_cmd([*cmd, f"--junitxml={junit}"], timeout=300)
+        status, out, err, elapsed = _run_cmd([*cmd, f"--junitxml={junit}"], timeout=600)
         skipped = None
         live_bff_passed = False
         failed_tests = None

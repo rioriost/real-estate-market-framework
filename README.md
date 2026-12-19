@@ -242,7 +242,7 @@ node web/e2e/run_e2e_tests.mjs
 .venv/bin/python tests/security/run_quality_gates.py --require-complete-formal-coverage --output /tmp/gis-release-evidence.json
 ```
 
-品質ゲートは、検証コマンドを起動できない場合は `BLOCKED`、時間切れは `FAIL` と記録し、残りのゲートと証跡 JSON の出力を続けます。どちらの場合も終了コードは非ゼロです。
+品質ゲートは、検証コマンドを起動できない場合は `BLOCKED`、時間切れは `FAIL` と記録し、残りのゲートと証跡 JSON の出力を続けます。どちらの場合も終了コードは非ゼロです。PostGIS と Lean を含む pytest 全体の実行上限は10分です。この上限は性能ベンチマークの合格基準とは別です。
 証跡スキーマ `3.7.0` の pytest `failed_tests` には失敗したテストのクラス名・名前・結果（`failure` または `error`）を記録します。空配列は失敗なし、`null` は JUnit を取得できなかったことを示します。失敗メッセージやトレースバックはこのフィールドに含めません。Azure 上の API の Entra DB 接続と発行元の実トークンによる認証は、ローカル合格とは別に `live_cloud_gates` の `azure_stamp_api_live_authentication` に記録します。
 検証前後に、Git のコミットと作業ツリー（未追跡・非無視ファイルを含む）の SHA-256 を記録します。前後で変更を検出した場合は `FAIL`、取得できない場合は `BLOCKED` です。ローカル証跡は `local_worktree` として区別し、GitHub Actions では前後とも `GITHUB_SHA` のクリーンなチェックアウトでなければコミットの証跡として扱いません。比較対象に混ざらないよう、出力先はリポジトリ外に指定してください。
 DB ゲートを実行する前に、4つの DSN が同じ PostgreSQL 17／PostGIS データベースを指し、アプリ・プラットフォーム・Ledger に各専用の非所有者ログインを使っていることを確認します。条件を満たさない場合は DB ゲートを実行せず、証跡に結果を記録します。これは接続の取り違えを検出するもので、DB が廃棄可能であることの証明ではありません。本番や共有 DB に対して `GIS_TEST_ISOLATED=1` を設定しないでください。
