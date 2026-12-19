@@ -6,12 +6,19 @@ services:
       POSTGRES_USER: gis_admin
       POSTGRES_PASSWORD: gis_dev_password
       POSTGRES_DB: real_estate_gis
+      GIS_DEV_APP_PASSWORD: gis_dev_app_password
+      GIS_DEV_REGISTRATION_PASSWORD: gis_dev_registration_password
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
-      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+      - ./db/migrations:/gis-migrations:ro
+      - ./db/dev/bootstrap.sh:/docker-entrypoint-initdb.d/20-gis-bootstrap.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gis_admin -d real_estate_gis"]
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$GIS_DEV_APP_PASSWORD" psql -Xw -h 127.0.0.1 -U gis_dev_app
+          -d "$$POSTGRES_DB" -Atqc 'SELECT 1'
       interval: 5s
       timeout: 5s
       retries: 10
@@ -26,9 +33,10 @@ services:
       DEMO_MODE: "false"
       DEFAULT_ISOLATION_MODE: "DEPLOYMENT_STAMP"
       GIS_JWT_HS256_SECRET: "horizondb-local-dev-secret-hs256-key-2026"
-      DATABASE_URL: "postgresql://gis_admin:gis_dev_password@horizondb-local:5432/real_estate_gis?gssencmode=disable"
+      DATABASE_URL: "postgresql://gis_dev_app:gis_dev_app_password@horizondb-local:5432/real_estate_gis?gssencmode=disable"
+      GIS_PLATFORM_DATABASE_URL: "postgresql://gis_dev_registration:gis_dev_registration_password@horizondb-local:5432/real_estate_gis?gssencmode=disable"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       horizondb-local:
         condition: service_healthy
@@ -41,9 +49,8 @@ services:
     environment:
       PORT: "8080"
       DEMO_MODE: "false"
-      GIS_JWT_HS256_SECRET: "horizondb-local-dev-secret-hs256-key-2026"
       GIS_API_URL: "http://gis-api:8000"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       - gis-api

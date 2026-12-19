@@ -12,4 +12,5 @@ USER node
 ENV PORT=8080
 EXPOSE 8080
 
-CMD ["node", "web/bff/server.mjs"]
+# This image does not contain the Python API used by the source checkout's demo fallback.
+CMD ["sh", "-c", "case \"${GIS_API_UPSTREAM_URL:-${API_UPSTREAM_URL:-${GIS_API_URL:-}}}\" in *[![:space:]]*) exec node web/bff/server.mjs ;; *) echo 'Set GIS_API_UPSTREAM_URL to the running GIS API' >&2; exit 1 ;; esac"]

@@ -17,11 +17,11 @@
 
 | レビュー・品質観点 | 設計・実装内容 | 実装パス |
 | :--- | :--- | :--- |
-| **① 認証・職務分掌・PII** | 本番は署名検証済み RS256 JWT 必須。審査者と起案者の分離、役割とテナントを検証。PII は AES-256-GCM で暗号化し、区画ごとの鍵を DB の外に保持。監査の保存先は PostgreSQL で、Confidential Ledger の受領証は発行しません。 | `api/security/`, `db/migrations/006_release_safety.sql` |
+| **① 認証・職務分掌・PII** | 本番は署名検証済み RS256 JWT 必須。審査者と起案者の分離、役割とテナントを検証。PII は AES-256-GCM で暗号化し、区画ごとの鍵を Azure Key Vault でラップして DB の外に保持。監査は PostgreSQL に保存し、別ワーカーが Confidential Ledger にコミットメントだけを記録できます。 | `api/security/`, `db/migrations/006_release_safety.sql`, `db/migrations/009_audit_ledger_outbox.sql` |
 | **② テナント分離** | 非所有者の DB ロール、`FORCE ROW LEVEL SECURITY`、版・地域・ズーム・出力の利用権限。管理 API はカタログ登録のみ行い、Bicep 資源はデプロイしません。 | `db/migrations/`, `infra/main.bicep` |
 | **③ 取込・公開** | `PostGISDatasetStaging` は道路・人口メッシュをトランザクションで検証して保存し、テナント別の現行版を切り替えます。以前の版への一段階ロールバックが可能。利用権限は版ごとに別途付与します。 | `jobs/ingest_and_worker.py`, `db/migrations/007_gis_runtime.sql` |
 | **④ モデルと実機の検証** | Lean 4 の20定理、公式 TLC の有限モデル（7,980個の異なる状態、3不変条件）、Lean 4 × Python × SQLite の10,000シード比較。PostGIS は別に非所有者の DB ロールによる API・SQL 固定ケースで検証し、モデル比較のレーンには含めません。 | `formal/`, `tests/diff-harness/`, `tests/integration/`, `db/tests/` |
-| **⑤ Fabric 公開制限** | 公開対象は集計スナップショットだけです。固定グリッドで `k < 10` の件数・価格を秘匿します。スナップショットへの本番投入処理と OneLake 接続は未実装・未検証です。旧設定で複製済みの生データは別途削除確認が必要です。 | `infra/fabric/onelake-mirroring-rls.sql`, `db/migrations/006_release_safety.sql` |
+| **⑤ Fabric 公開制限** | 承認済みの集計スナップショットだけを公開します。固定グリッドの各グループで、異なる区画が10件以上ある場合のみ件数・平均価格を保存します。OneLake 接続は未検証で、旧設定で複製済みの生データは別途削除確認が必要です。 | `infra/fabric/onelake-mirroring-rls.sql`, `db/migrations/008_fabric_snapshot_materialization.sql` |
 | **⑥ GIS 実行・移行** | 評価はテナントの対象地、商圏は実データの道路とメッシュを使用します。商圏の結果は既知人口のみで、東京向け EPSG:6677 と道路から50 mのバッファを使用します。Oracle 取込は SRID や WKT が欠落・不正な地物を隔離します。 | `api/domain/`, `api/repositories/postgis_repo.py`, `migration/oracle/` |
 
 ---
@@ -46,17 +46,103 @@ DEMO_MODE=true node web/bff/server.mjs 3000
 DEMO_MODE=true .venv/bin/python -m api.server 8080
 ```
 
+ローカル開発の PostGIS 構成は `docker compose -f docker-compose.dev.yml up --build` で起動します。公開ポートはループバックに限定し、認証情報は開発専用です。SQL 移行と専用 DB ログインの作成は、空の DB ボリュームの初期化時にだけ実行されます。旧構成や初期化失敗後のボリュームを作り直すには、データを削除してよい場合に限り `docker compose -f docker-compose.dev.yml down --volumes` を実行してから再起動してください。
+
 PostGIS API は [GIS](contracts/openapi-gis-v1.yaml)・[管理](contracts/openapi-cp-v1.yaml)契約に従います。組み込み UI はデモ用です。本番起動には `APP_ENV=production`、`DATABASE_URL`（テーブル非所有者で `gis_app_role` を継承する専用ログイン）、`GIS_JWT_ISSUER`、`GIS_JWT_AUDIENCE`、`GIS_JWT_RS256_PUBLIC_KEY`（PEM）が必要です。BFF を使用する際は `GIS_API_UPSTREAM_URL` に起動済み API を指定します。登録・ステージングには別途 `gis_platform_admin_role` の専用ログインを用意し、登録 API にだけ `GIS_PLATFORM_DATABASE_URL` を渡します。
 
-**本番リリースは保留。** PII のファイル鍵方式を使用する場合、`GIS_PII_KEY_DIRECTORY` はプロセス専用の権限 `0700` の絶対パスにし、DB のバックアップ・レプリケーション・ボリュームのスナップショットから除外してください。既存環境の更新前に旧 API と生データのミラーを停止してください。旧 DB 内鍵が残る場合、移行は停止します。旧バックアップの破棄と信頼できる原本からの再取込、管理鍵と Ledger 連携、実 Azure/Fabric の検証はリリース前に別途必要です。
+**本番リリースは保留。** 既存環境の更新前に旧 API と生データのミラーを停止してください。旧 DB 内鍵が残る場合、移行 `006` は停止します。旧バックアップの破棄と信頼できる原本からの再取込、実 Azure Key Vault／Ledger／Fabric の検証はリリース前に別途必要です。
+
+### PII 鍵管理と消去
+
+`GIS_PII_KEY_DIRECTORY` は、プロセス専用の権限 `0700` を持つ絶対パスにします。本番の PII 保存・復号・消去には `GIS_PII_KEY_VAULT_KEY_ID`（`https://<vault>.vault.azure.net/keys/<name>/<version>`）を指定します。非エクスポートの RSA 鍵（HSM 保護を推奨）を用い、アプリのマネージド ID に対象鍵だけの `Key Vault Crypto Service Encryption User` を付与します。ユーザー割り当て ID を使う場合は `GIS_PII_MANAGED_IDENTITY_CLIENT_ID` も指定します。スタンプごとに鍵とボリュームを分離します。Vault や鍵設定の異常時に本番で平文鍵へフォールバックしません。
+
+マネージド鍵の運用では `GIS_PII_KEY_VOLUME_ID` も必須です。初回設定または既存環境の更新時に、実際にマウントされた鍵ボリュームを確認し、スタンプごとに異なる UUID を小文字32桁の16進数（ハイフンなし）で設定します。その値と改行だけを `GIS_PII_KEY_DIRECTORY` 直下の `.gis-pii-volume-id`（権限 `0600`）に一度だけ記録し、API・取込・鍵移行で同じ設定を使います。実行時にマーカーを自動作成しません。マウント障害時に空ディレクトリへマーカーを再作成したり、別ボリュームへコピーしたりしないでください。
+
+区画ごとのデータ鍵は `RSA-OAEP-256` でラップし、鍵の版とともに専用ボリュームにのみ保持します。DB は不透明な区画鍵 ID で参照し、鍵やエンベロープを保存しません。KEK をローテーションする場合は同じ Vault・鍵名の新しい版を設定し、古いエンベロープが残る間はその版の復号を維持します。
+
+保存時は PostgreSQL が区画の登録文を受理してからエンベロープを永続化し、その後に DB を同期コミットします。登録文が拒否された場合は鍵ファイルを保存せず、Key Vault へのラップ要求も送りません。鍵の永続化に失敗した場合は登録をロールバックします。鍵の永続化後に障害が起きた場合は自動削除せず、正しい DB のコミット結果と鍵 ID を照合してから処理してください。
+
+平文のファイル鍵から移行する場合は、API と取込処理を停止し、上記の設定を行って `python -m api.security.pii_keys wrap-existing` を単独で実行します。同じ鍵に戻ることを確認してから区画鍵ファイルを原子的に置き換えます。途中で止まっても変換済みファイルは再実行時にスキップされ、消去時は移行の一時ファイルも削除します。DB 内の旧鍵、バックアップ、ディスク上に残り得る旧平文ブロックは別途廃止が必要です。
+
+消去は区画のエンベロープを削除するため、Key Vault 停止中でも実行でき、DB だけを復元しても区画鍵は戻りません。Key Vault の論理削除や purge protection を区画の消去には使いません。エンベロープや平文鍵のスナップショット・バックアップ・複製・復元可能な履歴が残る限り、不可逆な消去とは言えません。消去を保証するにはそれらを除外・廃止し、ボリュームの消失で区画データを復旧できない運用上の影響も事前に評価してください。
+
+移行 `010` 以降は、鍵の削除より先に消去要求と監査行を PostgreSQL に確定します。要求受理後は未完了でも復号を `409 PII_ERASURE_PENDING` で拒否します。ボリュームが未確認の場合は鍵ファイルが見つからなくても消去完了とせず、`503 PII_UNAVAILABLE` を返します。消去記録のない区画で復号鍵が見つからない場合も `503` です。障害解消後、`PRIVACY_OFFICER` が同じ区画に `/v1/pii/shred` を再実行すると元の要求を使って完了します。`shred_request_audit_id IS NOT NULL AND shredded_at IS NULL` の行を滞留として監視してください。成功応答は要求の `request_audit_id` と完了の `audit_id` を区別します。
+
+### Confidential Ledger 監査
+
+移行 `009` 以降のレビュー・復号・消去要求・消去完了では、各監査行と送信待ち行を同じ DB トランザクションで保存します。API は Ledger を呼ばず、既存行の再送や旧 `ledger_receipt_id` の引き継ぎも行いません。`GET /v1/audit-logs` は `not_anchored`（移行前）、`pending`（送信待ち）、`submitted`（取引 ID 取得済み）、`verified`（受領証検証済み）を区別します。`ledger_transaction_id` は `verified` の行にのみ入り、取引 ID は受領証本体ではありません。
+
+ワーカー `python -m jobs.anchor_audit_ledger` は API と別プロセスで実行します。専用の PostgreSQL ログインにだけ `gis_ledger_worker_role` を付与し、`GIS_LEDGER_DATABASE_URL` を設定します。Azure では専用のマネージド ID にプライベート Ledger のデータプレーン `Contributor` 権限を付与します。`GIS_LEDGER_ENDPOINT` に HTTPS オリジン、`GIS_LEDGER_SERVICE_CERTIFICATE` に別経路で確認したサービス証明書の PEM ファイル、ユーザー割り当て ID を使う場合は `GIS_LEDGER_MANAGED_IDENTITY_CLIENT_ID` を指定します。
+
+起動前に、DB 所有者が HTTPS オリジンと証明書の DER 形式の SHA-256（小文字の16進64桁）を1件登録します。ダイジェストは `openssl x509 -in "$GIS_LEDGER_SERVICE_CERTIFICATE" -outform DER | openssl dgst -sha256` で確認できます。
+
+```sql
+INSERT INTO gis_audit.ledger_destination (endpoint, service_certificate_sha256)
+VALUES ('https://<ledger>.confidential-ledger.azure.com', '<verified_der_sha256>');
+```
+
+ワーカーは送信・受領証取得の前に登録値を照合し、未登録や不一致の場合はキューを変更せず停止します。証明書をローテーションする場合は、新しい証明書を別経路で確認し、DB 側のダイジェストとワーカーの PEM を更新します。過去の受領証を再検証できるよう旧証明書も別途保管してください。送信済みの取引が参照するオリジンは変更できません。ワーカーは1回に最大50処理を行うため、受領証の読み込み期限を超えない間隔（例: 5秒）で再実行し、エラーと長期滞留を監視してください。
+
+Ledger の `gis-audit-v1` コレクションには、監査行のソルト付き SHA-256（64桁の16進文字列）だけを送ります。ソルト、テナント、区画、実行者、理由、平文は送信しません。検証済みの受領証は DB に保存します。再検証時は独立して保管したサービス証明書を使い、UTC で `to_jsonb(監査行) - 'ledger_receipt_id'` と版・種別を含む JSONB 配列を再生成し、`009` のハッシュと照合してください。これは記録の照合であり、未送信行の欠落や監査全体の完全性までは保証しません。
+
+受領証を取得・検証できない場合は、その行だけを保存済み取引 ID から再試行し、他の監査イベントは処理を続けます。Azure が書き込みを受理してから ID を DB に保存するまでに失敗した場合、同じコミットメントが重複する可能性があります。取引 ID があるのに受領証を取得・検証できない行が滞留したら、別の Ledger に再送せず、運用者が元の Ledger と照合してください。
+
+### 審査と実行結果の確定
+
+移行 `012` 以降、実行結果を承認・却下できるのは、同じテナント・実行ID・判定の審査行が実際に保存されたときだけです。API 用 DB ログインは既存の実行・審査行を直接更新できません。不整合な確定済み結果があると移行は失敗します。元の監査記録と照合し、安易に審査行を補わないでください。`012` は実行テーブルの書き換えと既存データの検査を行うため、メンテナンス時間を確保し、ファイル全体を1トランザクションで適用してください。`psql` で手動適用する場合は `--single-transaction -v ON_ERROR_STOP=1` を指定します。
+
+移行 `013` は、比較取引と商圏メッシュの証跡を実行結果JSONから同じトランザクションで生成します。証跡の直接書き込みはできません。既存の証跡と実行結果が一致しなければ移行を中止し、行を自動修正しません。旧APIは証跡を直接書き込むため、切り替え時は旧APIを停止してから、移行を1トランザクションで適用し、新APIを起動してください。
+
+移行 `014` では、審査を保存する際に、実行地域と参照した全データ版の利用権限をDBで再確認します。道路ネットワークを使う商圏では、人口メッシュと道路の両方が必要です。APIで最初に確認した後に権限が失効・取り消しされた場合も、審査・監査は保存されません。
+
+移行 `018` では、評価・商圏計算の結果を保存または再実行する際にも、DB が参照版の利用権限を確認し、保存トランザクション中は該当の権限行をロックします。保存より先に権限が取り消された場合、結果も証跡も保存・返却しません。
+
+移行 `019` では、アプリ用・運用用 DB ログインによる保存済みの結果と証跡の読み取りにも、参照した全データ版の利用権限を適用します。権限が失効した場合や、旧結果に権限判定に必要な実行地域・参照版が記録されていない場合は参照できませんが、履歴は削除されません。エクスポートには引き続き承認と別途エクスポート権限が必要です。
+
+移行 `022` 以降、非同期ジョブの完了はリース期限に達した時点で拒否されます。最初の確認後、更新前に期限に達した場合も、DB は空の結果ではなく `JOB_LEASE_EXPIRED` を返し、完了結果を保存しません。
+
+### 比較取引・用途地域・商圏データの取込と凍結
+
+比較取引は `is_frozen = FALSE` の版に取込用ロールで登録し、検証が済んだら版を凍結します。移行 `011` 以降、API 用 DB ログインは取引明細を読み取り専用とし、取込側でも凍結済みの版への追加・更新・削除や、版をまたぐ移動はできません。明細テーブルの `TRUNCATE` も拒否します。訂正は新しい版を作成してください。移行前に凍結した版の来歴は、この制約だけでは証明できません。
+
+道路・人口メッシュも、ステージング台帳の有無にかかわらず凍結後は明細を変更できません。移行 `015` 以降、`PostGISDatasetStaging` は検証登録と同じトランザクションで版を封印するため、公開前でも明細・ハッシュ・登録テナントは変更できません。公開時の凍結と公開ポインターの切り戻しは従来どおりです。
+
+移行 `015` は取り込み・公開ジョブを停止し、1トランザクションで適用してください。旧方式で登録済みの未凍結版は `legacy_unverified` として保持します。これらの版は公開できないため、新しいリリース ID で再取り込み・再検証してください。
+
+移行 `016` は公開先と切り戻し先の両方が、同じテナント・種別で検証登録された凍結済みの版であることを DB で確認します。公開時は直前の版を保存し、切り戻し後はその参照を消去します。矛盾した既存ポインターがあれば移行を中止するため、対象テナントの公開記録と照合してください。移行は1トランザクションで適用します。利用権限は引き続き参照時に確認します。
+
+移行 `017` は道路明細を `road_graph` 版、人口メッシュ明細を `estat_mesh` 版に限定し、既存明細も検査します。種別不一致が見つかったら、元データ・既存ランと照合し、旧版の保全方法を決めるまで適用を中止してください。正しいデータは新しいリリース ID で再取り込みし、凍結済みの版や実行履歴は自動修正しません。取込・公開を止めて1トランザクションで適用します。
+
+移行 `020` 以降、アプリ用 DB ログインは人口・世帯数の元列を直接参照できません。商圏計算は利用権限を確認する DB 関数を経由し、秘匿セルを `NULL` として扱います。公開セルの実測ゼロや、凍結済みの原本は変更しません。切り替え時は旧 API を停止してから移行を適用し、新 API を起動します。
+
+用途地域のポリゴンを取り込んだら、**版を凍結する前に** `SELECT gis_core.refresh_subdivided_zones('<release_id>');` を実行し、分割後の図形を確認してください。移行 `021` 以降は、凍結すると原本も分割結果も変更できません。移行時に既存の図形は再計算しません。凍結済みの版に修正が必要な場合は、新しいリリース ID で取り込み直してください。
+
+### Fabric 向け集計スナップショット
+
+DB 所有者は、専用の `DEPLOYMENT_STAMP` と同じテナント専用の配信先であることを確認し、`gis_core.fabric_snapshot_scope` に対象 `tenant_id` を1件登録します。発行担当の専用ログインには `gis_fabric_publisher_role` を付与します。このロールに生データの読み取り権限や、スナップショットへの直接書き込み権限はありません。
+
+DB 所有者は、対象テナントの出力許可を確認したうえで、版・地域ごとの候補を事前に取得します。審査では、過去に公開した集計との差分から個別取引を推定できないかを確認してください。`k ≥ 10` やハッシュの一致だけでは、このリスクを排除できません。
+
+```sql
+BEGIN;
+SET LOCAL app.current_tenant_id = '<tenant_id>';
+SELECT cells, content_sha256 FROM gis_core.preview_fabric_sales_snapshot('<release_id>', '<region_code>');
+COMMIT;
+
+-- Only after disclosure review. Use the digest of the candidate that was actually reviewed.
+INSERT INTO gis_core.fabric_snapshot_approval (tenant_id, release_id, region_code, content_sha256, review_reference)
+VALUES ('<tenant_id>', '<release_id>', '<region_code>', '<reviewed_content_sha256>', '<review_reference>');
+```
+
+発行担当は `SELECT gis_core.materialize_fabric_sales_snapshot('<release_id>', '<region_code>');` を実行します。出力許可と承認の両方が必要です。集計結果が審査後に変わった場合は再審査が必要で、未承認・不一致の場合は行を公開しません。同じ区画の複数取引は先に平均し、区画を一票として集計します。同じ版・地域の再実行は、初回が0件でも再集計しません。承認を取り消しても、公開済みの行や OneLake 上のコピーは削除されません。既に行が入っている旧スナップショットは、新マイグレーションの制約を満たさないため、移行前に処理と配信先の確認が必要です。
 
 ---
 
 ## 3. 品質ゲート・検証スイート実行コマンド
 
 ```bash
-# 1. Lean 4 形式証明ビルド (20定理) & sorry/admit/axiom ゼロ検証
-cd formal && lake build && ! grep -rnw -E "sorry|admit|axiom" GisSpec/ && cd ..
+# 1. Lean 4 形式証明ビルド、必須20定理と依存公理の検証
+(cd formal && lake build && lake env lean VerifyProofs.lean && ! grep -rnw -E "sorry|admit|axiom" GisSpec/)
 
 # 2. 静的解析・型検査・セキュリティ・SQL 構文検査 (Ruff, Pyright, Bandit, SQLFluff)
 .venv/bin/ruff check api jobs routing migration tests infra
@@ -67,23 +153,55 @@ cd formal && lake build && ! grep -rnw -E "sorry|admit|axiom" GisSpec/ && cd ..
 # 3. Azure Bicep -> ARM JSON AST コンパイル & セキュリティ不変条件検証
 .venv/bin/python infra/validate_infra.py
 
-# 4. 廃棄可能な PostGIS に全移行・合成シード・infra/fabric/onelake-mirroring-rls.sql を適用
-# GIS_ADMIN_DATABASE_URL、GIS_TEST_DATABASE_URL、GIS_TEST_PLATFORM_DATABASE_URL、
-# GIS_TEST_ISOLATED=1 を設定してから実行
+# 4. 空の廃棄可能な PostgreSQL 17／PostGIS を検証用に初期化
+# GIS_ADMIN_DATABASE_URL と GIS_TEST_ISOLATED=1 を設定して実行
+.venv/bin/python -m tests.security.postgis_fixture
+# 同じ DB に専用のアプリ・プラットフォーム・Ledger ログインを作成し、
+# GIS_TEST_DATABASE_URL、GIS_TEST_PLATFORM_DATABASE_URL、GIS_TEST_LEDGER_DATABASE_URL を設定
+# pytest の BFF → Python API → PostGIS 検証には Node.js が必要
 psql "$GIS_TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f db/tests/01_pgtap_gis_rls.sql
+psql "$GIS_ADMIN_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f db/tests/02_fabric_snapshot.sql
 .venv/bin/pytest --cov=api --cov=jobs --cov=routing --cov=migration --cov-branch --cov-fail-under=85
 
 # 5. Lean 4 × Python × SQLite のモデル差分 (10,000 シード)
 .venv/bin/python tests/diff-harness/run_diff_10k.py --seeds 10000
 
-# 6. 3層 Web UI & BFF E2E コントラクトテスト
+# 6. デモ Web UI & BFF コントラクトテスト（PostGIS 経路は上記 pytest で検証）
 node web/e2e/run_e2e_tests.mjs
 
-# 7. 検証済み TLC v1.8.0 の JAR を TLA_TOOLS_JAR に指定して証跡 JSON を生成
+# 7. 公式 TLC v1.8.0 の JAR を TLA_TOOLS_JAR に指定して証跡 JSON を生成
 .venv/bin/python tests/security/run_quality_gates.py --output /tmp/gis-release-evidence.json
 ```
 
-性能測定はデモではなく、合成データの PostGIS と認証済み評価 API を使用します。廃棄可能な DB のアプリ用 DSN を `DATABASE_URL` に指定し、`GIS_TEST_ISOLATED=1` とテスト専用の `GIS_JWT_HS256_SECRET`（32バイト以上）を設定して `PYTHONPATH=. .venv/bin/python tests/integration/benchmark_postgis_http.py --environment <測定環境の識別子>` を実行します。20件のウォームアップ後に200件を並列度8で再実行し、p95・成功件数/秒・エラー率を記録します。同一条件の JSON を `--baseline` に指定すると p95 が10%超悪化した場合に要レビューとして終了します。初回測定は比較基準であり、本番容量や実データでの推定精度を保証しません。
+品質ゲートは、検証コマンドを起動できない場合は `BLOCKED`、時間切れは `FAIL` と記録し、残りのゲートと証跡 JSON の出力を続けます。どちらの場合も終了コードは非ゼロです。
+検証前後に、Git のコミットと作業ツリー（未追跡・非無視ファイルを含む）の SHA-256 を記録します。前後で変更を検出した場合は `FAIL`、取得できない場合は `BLOCKED` です。ローカル証跡は `local_worktree` として区別し、GitHub Actions では前後とも `GITHUB_SHA` のクリーンなチェックアウトでなければコミットの証跡として扱いません。比較対象に混ざらないよう、出力先はリポジトリ外に指定してください。
+DB ゲートを実行する前に、4つの DSN が同じ PostgreSQL 17／PostGIS データベースを指し、アプリ・プラットフォーム・Ledger に各専用の非所有者ログインを使っていることを確認します。条件を満たさない場合は DB ゲートを実行せず、証跡に結果を記録します。これは接続の取り違えを検出するもので、DB が廃棄可能であることの証明ではありません。本番や共有 DB に対して `GIS_TEST_ISOLATED=1` を設定しないでください。
+初期化時に、マイグレーション・合成シード・Fabric 設定を適用した順序と SHA-256 を同じトランザクションで記録します。品質ゲートと実 DB の pytest は、この記録が作業ツリーの SQL と一致する場合だけ実行します。手動で初期化した DB や入力が変わった DB は、記録を後付けせず、新しい廃棄可能な DB に作り直してください。
+PostGIS のゲートは BFF 経由の必須ケースが実際に通過したことを JUnit 結果で確認し、`live_bff_postgis_passed` として記録します。
+Lean のゲートは必須20定理がコンパイル済み環境に存在することを確認し、定理ごとの依存公理を記録します。許可する公理は Lean 標準の `propext` と `Quot.sound` のみです。
+TLC は JAR の作業用コピーを固定の SHA-256 と照合し、一致したコピーだけを実行します。不一致の場合は Java を起動せず、TLA+ ゲートを `FAIL` とします。
+`GisWorkflow.cfg` の末尾の `INVARIANTS` には、公開版の一意性、ジョブのフェンシング、審査の職務分掌に対応する3項目を指定します。ゲートは実行する設定の一覧を照合し、欠落や変更があれば `FAIL` とします。
+
+性能測定はデモではなく、合成データの PostGIS と認証済み評価 API を使用します。`tests.security.postgis_fixture` で初期化した廃棄可能な DB のアプリ用 DSN を `DATABASE_URL`、同じ DB の初期化用 DSN を `GIS_ADMIN_DATABASE_URL` に指定します。`GIS_TEST_ISOLATED=1` とテスト専用の `GIS_JWT_HS256_SECRET`（32バイト以上）を設定して `PYTHONPATH=. .venv/bin/python tests/integration/benchmark_postgis_http.py --environment <測定環境の識別子>` を実行します。各モードとも20件のウォームアップ後に200件を並列度8で測定します。p95 は応答本文を受け取るまでの時間で、応答内容と保存結果の照合は含めません。成功件数/秒とエラー率も記録します。
+
+両 DSN が同じ DB を指し、アプリ用接続が非所有者であることと、適用済み SQL の記録が作業ツリーと一致することを測定前後に確認します。記録全体の SHA-256 をレポートに残します。照合の有無が異なるレポートは比較できませんが、マイグレーションの変更前後を比較する場合は、それぞれの作業ツリーで初期化した別の DB を使えます。
+
+両モードで、アプリ接続に適用された PostgreSQL のプランナー、JIT、対象のメモリ・並列実行設定を測定前後に照合します。`query_settings` として比較条件に記録し、異なる設定や未記録の旧レポートとの比較は拒否します。
+
+既定の `--workload replay`（`replay_v3`）は、最初に保存した1件と一致する応答を成功として数えます。`--workload create`（`create_v2`）は毎回異なる冪等キーを送り、期待どおりの評価結果が個別のランとして保存され、比較取引の証跡テーブルも応答内容と一致する場合だけ成功として数えます。新規作成では、その都度シード直後の廃棄可能な DB を使ってください。ベンチマークはランを削除せず、対象テナントに既存ランが見える DB では新規作成モードを開始しません。
+
+`create_v2` は、同期スタンバイのないローカル DB で `fsync`・`full_page_writes` が有効、`synchronous_commit` が `on` または `local`、保存先の2テーブルが WAL 記録ありの場合だけ測定します。書き込み設定をアプリ接続で測定前後に照合し、基準値との比較条件にも含めます。設定を記録していない `create_v1` とは比較できません。
+
+`--baseline` で単発比較できるのは、ワークロード・実 DB の評価入力ハッシュ・リクエスト・測定環境が一致し、全200件が成功して p95 が正の有限値である JSON だけです。リプレイと新規作成の基準値は混用できません。測定前後で評価入力や対象ソースが変わった場合、またはリプレイ対象の保存済みランが変わった場合は結果を出しません。p95 が10%を超えて悪化した場合の単発警告は、再現性の確認を促すものです。
+単発・反復比較とも、リプレイでは照合済みのラン ID、新規作成では測定開始時の既存ランが0件で、保存を照合できた件数が測定件数と一致することをレポート上で確認します。
+
+反復比較は、同じ条件で基準側と候補側を各3回以上、同数ずつ別プロセスで測定します。可能な限り実行順を交互にし、並行実行は避けてください。両グループ間で測定 ID の重複は認めず、各グループ内で API・経路処理・マイグレーション・依存定義・測定スクリプトのソースハッシュが一致する必要があります。測定 ID とソースハッシュがない旧レポートは反復比較に使用できません。
+
+```shell
+.venv/bin/python tests/integration/compare_postgis_benchmarks.py --baseline base-{1,2,3}.json --candidate candidate-{1,2,3}.json
+```
+
+候補側の全 p95 が基準側の全 p95 に対して10%超悪化なら `REVIEW`（終了コード2）、全比較で10%以内なら `WITHIN_THRESHOLD`（0）、判定が分かれれば `INCONCLUSIVE`（3）です。不適格な測定データは拒否します（1）。これは実測範囲の比較であり、統計的な有意差や本番容量、実データでの推定精度を保証しません。
 
 ---
 

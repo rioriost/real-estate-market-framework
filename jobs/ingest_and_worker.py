@@ -263,6 +263,7 @@ class PostGISDatasetStaging:
                     SELECT r.raw_sha256, r.dataset_kind, r.source_provider, r.license_summary, r.valid_from, r.published_at
                       FROM gis_core.dataset_release r JOIN gis_core.dataset_stage s USING (release_id)
                      WHERE r.release_id = %s AND s.tenant_id = %s
+                       AND (r.is_frozen OR r.stage_status = 'sealed')
                     """, (release, tenant),
                 ).fetchone()
                 if existing != (digest, kind, source, license_summary, valid_from, published_at):
@@ -297,7 +298,7 @@ class PostGISDatasetStaging:
                          0 if confidential else feature["population"], confidential, "X" if confidential else None,
                          normalized["wkt"]),
                     )
-            conn.execute("INSERT INTO gis_core.dataset_stage VALUES (%s, %s)", (release, tenant))
+            conn.execute("INSERT INTO gis_core.dataset_stage (release_id, tenant_id) VALUES (%s, %s)", (release, tenant))
         return digest
 
     def publish(self, tenant: str, release: str) -> str:
@@ -306,7 +307,10 @@ class PostGISDatasetStaging:
                 """
                 SELECT r.dataset_kind, r.is_frozen FROM gis_core.dataset_release r
                   JOIN gis_core.dataset_stage s USING (release_id)
-                 WHERE r.release_id = %s AND s.tenant_id = %s FOR UPDATE OF r
+                 WHERE r.release_id = %s AND s.tenant_id = %s
+                   AND (r.is_frozen OR r.stage_status = 'sealed')
+                 -- Allow rollback to take the release's foreign-key lock while we wait on its pointer.
+                 FOR NO KEY UPDATE OF r
                 """,
                 (release, tenant),
             ).fetchone()
@@ -519,7 +523,7 @@ class LeaseFencedJobQueue:
             raise PermissionError(
                 f"FENCING_TOKEN_REJECTED: stale attempt_token {attempt_token} != current {job['attempt_token']}"
             )
-        if job["status"] != "running" or job["lease_until"] is None or current_time > job["lease_until"]:
+        if job["status"] != "running" or job["lease_until"] is None or current_time >= job["lease_until"]:
             raise PermissionError(f"LEASE_EXPIRED: lease for job {job_id} expired before completion")
 
         job["status"] = "completed"

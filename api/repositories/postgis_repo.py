@@ -27,7 +27,11 @@ from shapely.geometry import LineString, Point
 
 from api.demo.fixtures_repo import PiiShreddedError
 from api.domain.catchment import Mesh, Road, compute_spatial_catchment
-from api.security.pii_keys import ParcelKeyStore
+from api.security.pii_keys import KeyStoreUnavailable, ParcelKeyStore
+
+
+class PiiErasurePendingError(RuntimeError):
+    """The committed erasure request has not yet been completed."""
 
 
 def _normalize_pg_dsn(dsn: str) -> str:
@@ -54,7 +58,7 @@ class PostGISRepository:
         self.key_store = key_store
 
     def _keys(self) -> ParcelKeyStore:
-        return self.key_store or ParcelKeyStore(os.environ.get("GIS_PII_KEY_DIRECTORY"))
+        return self.key_store or ParcelKeyStore.from_environment()
 
     def _set_tx_context(
         self,
@@ -63,29 +67,123 @@ class PostGISRepository:
         actor_id: str = "system",
         actor_role: str = "VIEWER",
     ) -> None:
-        conn.execute("SELECT set_config('app.current_tenant_id', %s, true)", (tenant_id,))
-        conn.execute("SELECT set_config('app.current_actor_id', %s, true)", (actor_id,))
-        conn.execute("SELECT set_config('app.current_actor_role', %s, true)", (actor_role,))
+        conn.execute(
+            """
+            SELECT set_config('app.current_tenant_id', %s, true),
+                   set_config('app.current_actor_id', %s, true),
+                   set_config('app.current_actor_role', %s, true)
+            """,
+            (tenant_id, actor_id, actor_role),
+        )
 
     def check_readiness(self) -> dict[str, Any]:
-        """Executes a live PostGIS + dataset_release readiness probe for `/readyz`."""
+        """Check required PostGIS migrations and the application login for `/readyz`."""
         with psycopg.connect(self.dsn, connect_timeout=3) as conn:
             row = conn.execute(
                 """
-                SELECT PostGIS_Full_Version(), to_regclass('gis_core.dataset_stage'),
+                SELECT PostGIS_Full_Version(),
+                       (
+                           SELECT count(*) = 3 FROM pg_trigger
+                            WHERE tgrelid = to_regclass('gis_core.dataset_stage')
+                              AND tgfoid = to_regprocedure('gis_core.guard_dataset_stage()')
+                              AND tgname IN ('trg_seal_dataset_stage', 'trg_dataset_stage_immutable',
+                                             'trg_dataset_stage_no_truncate')
+                              AND tgenabled IN ('O', 'A')
+                       )
+                           AND EXISTS (
+                               SELECT FROM pg_trigger
+                                WHERE tgrelid = to_regclass('gis_core.dataset_publication')
+                                  AND tgfoid = to_regprocedure('gis_core.guard_dataset_publication()')
+                                  AND tgname = 'trg_dataset_publication_integrity' AND tgenabled IN ('O', 'A')
+                           )
+                           AND (
+                               SELECT count(*) = 4 FROM pg_constraint WHERE convalidated
+                                AND (conrelid, conname, contype) IN (
+                                    (to_regclass('gis_core.mesh_stat'), 'mesh_stat_dataset_kind_check', 'c'),
+                                    (to_regclass('gis_core.mesh_stat'), 'mesh_stat_release_kind_fkey', 'f'),
+                                    (to_regclass('gis_core.road_edge'), 'road_edge_dataset_kind_check', 'c'),
+                                    (to_regclass('gis_core.road_edge'), 'road_edge_release_kind_fkey', 'f')
+                                )
+                           )
+                           AND to_regclass('gis_audit.ledger_outbox') IS NOT NULL
+                           AND to_regprocedure('owner_pii.guard_parcel_erasure()') IS NOT NULL
+                           AND COALESCE(has_function_privilege(to_regprocedure('gis_core.read_entitled_mesh(text,text)'), 'EXECUTE'), FALSE)
+                           AND (
+                               SELECT count(*) = 6 FROM pg_trigger
+                                WHERE tgfoid = to_regprocedure('gis_core.guard_staged_features()')
+                                  AND tgenabled IN ('O', 'A')
+                                  AND (tgrelid, tgname) IN (
+                                      (to_regclass('gis_core.sale_record'), 'trg_frozen_sale_features'),
+                                      (to_regclass('gis_core.sale_record'), 'trg_sale_no_truncate'),
+                                      (to_regclass('gis_core.road_edge'), 'trg_frozen_road_features'),
+                                      (to_regclass('gis_core.road_edge'), 'trg_road_no_truncate'),
+                                      (to_regclass('gis_core.mesh_stat'), 'trg_frozen_mesh_features'),
+                                      (to_regclass('gis_core.mesh_stat'), 'trg_mesh_no_truncate')
+                                  )
+                           )
+                           AND EXISTS (
+                               SELECT FROM pg_constraint
+                                WHERE conrelid = to_regclass('gis_core.analysis_run')
+                                  AND conname = 'analysis_run_requires_review' AND contype = 'f' AND convalidated
+                           )
+                           AND (
+                               SELECT count(*) = 4 FROM pg_trigger
+                                WHERE tgrelid = to_regclass('gis_core.run_review') AND tgenabled IN ('O', 'A')
+                                  AND tgname IN ('trg_review_actor', 'trg_run_review_integrity',
+                                                'trg_run_review_scope', 'trg_finalize_reviewed_run')
+                           )
+                           AND EXISTS (
+                               SELECT FROM pg_trigger
+                                WHERE tgrelid = to_regclass('gis_core.analysis_run')
+                                  AND tgfoid = to_regprocedure('gis_core.project_run_evidence()')
+                                  AND tgname = 'trg_project_run_evidence' AND tgenabled IN ('O', 'A')
+                           )
+                           AND EXISTS (
+                               SELECT FROM pg_trigger
+                                WHERE tgrelid = to_regclass('gis_core.analysis_run')
+                                  AND tgfoid = to_regprocedure('gis_core.require_analysis_run_entitlement()')
+                                  AND tgname = 'trg_analysis_run_entitlement' AND tgenabled IN ('O', 'A')
+                           )
+                           AND (
+                               SELECT count(*) = 3 FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+                                WHERE NOT p.polpermissive AND p.polcmd = 'r' AND c.relrowsecurity AND c.relforcerowsecurity
+                                  AND (p.polrelid, p.polname) IN (
+                                      (to_regclass('gis_core.analysis_run'), 'p_entitled_analysis_run'),
+                                      (to_regclass('gis_core.comparable_evidence'), 'p_entitled_comparable_evidence'),
+                                      (to_regclass('gis_core.mesh_contribution'), 'p_entitled_mesh_contribution')
+                                  )
+                           ),
                        NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)
                        AND current_user <> 'gis_app_user'
                        AND pg_has_role(current_user, 'gis_app_role', 'USAGE')
+                       AND NOT has_table_privilege(to_regclass('gis_core.sale_record'), 'DELETE, TRUNCATE')
+                       AND NOT has_any_column_privilege(to_regclass('gis_core.sale_record'), 'INSERT, UPDATE')
+                       AND NOT EXISTS (
+                           SELECT FROM unnest(ARRAY['population', 'households', 'suppression_symbol']) AS m(column_name)
+                            WHERE has_column_privilege(to_regclass('gis_core.mesh_stat'), m.column_name, 'SELECT')
+                       )
+                       AND NOT EXISTS (
+                           SELECT FROM unnest(ARRAY[to_regclass('gis_core.analysis_run'), to_regclass('gis_core.run_review')]) AS r(relation)
+                            WHERE has_any_column_privilege(r.relation, 'UPDATE')
+                               OR has_table_privilege(r.relation, 'DELETE, TRUNCATE')
+                       )
+                       AND NOT EXISTS (
+                           SELECT FROM unnest(ARRAY[to_regclass('gis_core.comparable_evidence'),
+                                                    to_regclass('gis_core.mesh_contribution')]) AS r(relation)
+                            WHERE has_any_column_privilege(r.relation, 'INSERT, UPDATE')
+                               OR has_table_privilege(r.relation, 'DELETE, TRUNCATE')
+                       )
                        AND NOT pg_has_role(current_user, 'gis_platform_admin_role', 'MEMBER')
+                       AND NOT COALESCE(pg_has_role(current_user, to_regrole('gis_ledger_worker_role'), 'MEMBER'), FALSE)
                        AND NOT EXISTS (
                            SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                            WHERE n.nspname IN ('gis_core', 'owner_pii')
+                            WHERE n.nspname IN ('gis_core', 'owner_pii', 'gis_audit')
                               AND pg_has_role(current_user, c.relowner, 'MEMBER')
                        )
                   FROM pg_roles WHERE rolname = current_user
                 """
             ).fetchone()
-            if row is None or row[1] is None:
+            if row is None or not row[1]:
                 raise RuntimeError("Required PostGIS migrations are not installed")
             if not row[2]:
                 raise RuntimeError("Database login is not a scoped, non-owner GIS application login")
@@ -196,58 +294,77 @@ class PostGISRepository:
     ) -> list[dict[str, Any]]:
         with psycopg.connect(self.dsn) as conn:
             self._set_tx_context(conn, tenant_id)
-            rows = conn.execute(
-                """
-                SELECT e.sale_id, e.parcel_pseudo_id, e.distance_m, e.zone_category, e.land_type,
-                       e.precision_level, e.tx_start_date, e.tx_end_date, e.published_at,
-                       e.base_unit_man_yen, e.time_adj_factor, e.adjusted_unit_man_yen,
-                       e.lot_number_masked, e.owner_name_masked, e.adopted, e.reason_code
-                  FROM gis_core.evaluate_sales_evidence(
-                      %s, %s, %s::float8, %s::float8, %s::float8,
-                      %s, %s, %s::date, %s::date
-                  ) e JOIN gis_core.sale_record s
-                    ON s.tenant_id = %s AND s.release_id = %s AND s.sale_id = e.sale_id
-                 WHERE s.region_code = %s AND s.published_at <= %s::date
-                 ORDER BY e.sale_id
-                """,
-                (
-                    tenant_id,
-                    release_id,
-                    subject_lon,
-                    subject_lat,
-                    radius_m,
-                    subject_zone,
-                    subject_land_type,
-                    as_of,
-                    known_at,
-                    tenant_id,
-                    release_id,
-                    region_code,
-                    known_at,
-                ),
-            ).fetchall()
+            return self._read_sales_evidence(
+                conn, tenant_id, release_id, subject_lon, subject_lat, radius_m,
+                subject_zone, subject_land_type, as_of, known_at, region_code,
+            )
 
-            return [
-                {
-                    "sale_id": str(r[0]),
-                    "parcel_pseudo_id": str(r[1]),
-                    "distance_m": float(r[2]),
-                    "zone_category": str(r[3]),
-                    "land_type": str(r[4]),
-                    "precision_level": str(r[5]),
-                    "tx_start_date": r[6].isoformat() if isinstance(r[6], date) else str(r[6]),
-                    "tx_end_date": r[7].isoformat() if isinstance(r[7], date) else str(r[7]),
-                    "published_at": r[8].isoformat() if isinstance(r[8], date) else str(r[8]),
-                    "base_unit_man_yen": float(r[9]),
-                    "time_adj_factor": float(r[10]),
-                    "adjusted_unit_man_yen": float(r[11]),
-                    "lot_number_masked": str(r[12]),
-                    "owner_name_masked": str(r[13]),
-                    "adopted": bool(r[14]),
-                    "reason_code": str(r[15]),
-                }
-                for r in rows
-            ]
+    @staticmethod
+    def _read_sales_evidence(
+        conn: psycopg.Connection[Any],
+        tenant_id: str,
+        release_id: str,
+        subject_lon: float,
+        subject_lat: float,
+        radius_m: float,
+        subject_zone: str,
+        subject_land_type: str,
+        as_of: str,
+        known_at: str,
+        region_code: str,
+    ) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT e.sale_id, e.parcel_pseudo_id, e.distance_m, e.zone_category, e.land_type,
+                   e.precision_level, e.tx_start_date, e.tx_end_date, e.published_at,
+                   e.base_unit_man_yen, e.time_adj_factor, e.adjusted_unit_man_yen,
+                   e.lot_number_masked, e.owner_name_masked, e.adopted, e.reason_code
+              FROM gis_core.evaluate_sales_evidence(
+                  %s, %s, %s::float8, %s::float8, %s::float8,
+                  %s, %s, %s::date, %s::date
+              ) e JOIN gis_core.sale_record s
+                ON s.tenant_id = %s AND s.release_id = %s AND s.sale_id = e.sale_id
+             WHERE s.region_code = %s AND s.published_at <= %s::date
+             ORDER BY e.sale_id
+            """,
+            (
+                tenant_id,
+                release_id,
+                subject_lon,
+                subject_lat,
+                radius_m,
+                subject_zone,
+                subject_land_type,
+                as_of,
+                known_at,
+                tenant_id,
+                release_id,
+                region_code,
+                known_at,
+            ),
+        ).fetchall()
+
+        return [
+            {
+                "sale_id": str(r[0]),
+                "parcel_pseudo_id": str(r[1]),
+                "distance_m": float(r[2]),
+                "zone_category": str(r[3]),
+                "land_type": str(r[4]),
+                "precision_level": str(r[5]),
+                "tx_start_date": r[6].isoformat() if isinstance(r[6], date) else str(r[6]),
+                "tx_end_date": r[7].isoformat() if isinstance(r[7], date) else str(r[7]),
+                "published_at": r[8].isoformat() if isinstance(r[8], date) else str(r[8]),
+                "base_unit_man_yen": float(r[9]),
+                "time_adj_factor": float(r[10]),
+                "adjusted_unit_man_yen": float(r[11]),
+                "lot_number_masked": str(r[12]),
+                "owner_name_masked": str(r[13]),
+                "adopted": bool(r[14]),
+                "reason_code": str(r[15]),
+            }
+            for r in rows
+        ]
 
     def save_analysis_run(self, run_record: dict[str, Any]) -> dict[str, Any]:
         tenant_id = str(run_record["tenant_id"])
@@ -264,36 +381,41 @@ class PostGISRepository:
 
         with psycopg.connect(self.dsn) as conn:
             self._set_tx_context(conn, tenant_id, created_by)
-            inserted = conn.execute(
-                """
-                INSERT INTO gis_core.analysis_run (
-                    tenant_id, run_id, run_kind, idempotency_key, input_hash,
-                    as_of, known_at, release_id, rule_version, status, created_by, result_json
-                ) VALUES (
-                    %s, %s, %s, %s, %s,
-                    %s::date, %s::date, %s, %s, %s, %s, %s::jsonb
-                )
-                ON CONFLICT DO NOTHING RETURNING run_id
-                """,
-                (
-                    tenant_id,
-                    run_id,
-                    run_kind,
-                    idempotency_key,
-                    input_hash,
-                    as_of,
-                    known_at,
-                    release_id,
-                    rule_version,
-                    status,
-                    created_by,
-                    json.dumps(run_record),
-                ),
-            ).fetchone()
+            try:
+                inserted = conn.execute(
+                    """
+                    INSERT INTO gis_core.analysis_run (
+                        tenant_id, run_id, run_kind, idempotency_key, input_hash,
+                        as_of, known_at, release_id, rule_version, status, created_by, result_json
+                    ) VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s::date, %s::date, %s, %s, %s, %s, %s::jsonb
+                    )
+                    ON CONFLICT DO NOTHING RETURNING run_id
+                    """,
+                    (
+                        tenant_id,
+                        run_id,
+                        run_kind,
+                        idempotency_key,
+                        input_hash,
+                        as_of,
+                        known_at,
+                        release_id,
+                        rule_version,
+                        status,
+                        created_by,
+                        json.dumps(run_record),
+                    ),
+                ).fetchone()
+            except psycopg.errors.InsufficientPrivilege as exc:
+                if exc.diag.message_primary == "ANALYSIS_RUN_NOT_ENTITLED":
+                    raise LookupError("ANALYSIS_RUN_NOT_ENTITLED") from exc
+                raise
             if inserted is None:
                 existing = conn.execute(
                     """
-                    SELECT status, created_by, result_json, input_hash
+                    SELECT status, created_by, result_json, input_hash, run_kind, release_id
                       FROM gis_core.analysis_run
                      WHERE tenant_id = %s AND (run_id = %s OR idempotency_key = %s)
                     """,
@@ -301,50 +423,15 @@ class PostGISRepository:
                 ).fetchall()
                 if len(existing) != 1 or existing[0][3] != input_hash:
                     raise ValueError("IDEMPOTENCY_PAYLOAD_MISMATCH")
-                current_status, current_creator, stored, _ = existing[0]
+                current_status, current_creator, stored, _, stored_kind, stored_release = existing[0]
+                # The insert guard locked the requested scope, not an unrelated stored result.
+                if (stored_kind, stored_release) != (run_kind, release_id) or any(
+                    stored.get(field) != run_record.get(field)
+                    for field in ("release_id", "region_code", "road_release_id", "geometry_mode")
+                ):
+                    raise ValueError("IDEMPOTENCY_PAYLOAD_MISMATCH")
                 return {**stored, "status": current_status, "created_by": current_creator}
 
-            if run_kind == "valuation" and "evidence" in run_record:
-                for ev in run_record["evidence"]:
-                    conn.execute(
-                        """
-                        INSERT INTO gis_core.comparable_evidence (
-                            tenant_id, run_id, sale_id, distance_m, adopted, reason_code, reason, adjusted_unit_man
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (tenant_id, run_id, sale_id) DO NOTHING
-                        """,
-                        (
-                            tenant_id,
-                            run_id,
-                            ev["sale_id"],
-                            ev["distance_m"],
-                            bool(ev["adopted"]),
-                            ev["reason_code"],
-                            ev.get("reason", ev["reason_code"]),
-                            ev["adjusted_unit_man_yen"],
-                        ),
-                    )
-            elif run_kind == "catchment" and "cells" in run_record:
-                for cell in run_record["cells"]:
-                    conn.execute(
-                        """
-                        INSERT INTO gis_core.mesh_contribution (
-                            tenant_id, run_id, mesh_code, population, weight_a, weight_b, added_pop, category
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (tenant_id, run_id, mesh_code) DO NOTHING
-                        """,
-                        (
-                            tenant_id,
-                            run_id,
-                            cell["mesh_code"],
-                            cell["population"],
-                            cell["weight_a"],
-                            cell["weight_b"],
-                            cell["added_pop"],
-                            str(cell.get("category", "OUTSIDE")),
-                        ),
-                    )
-            conn.commit()
         return run_record
 
     def get_analysis_run(self, tenant_id: str, run_id: str) -> dict[str, Any] | None:
@@ -423,13 +510,15 @@ class PostGISRepository:
         owner_masked: str,
     ) -> None:
         keys = self._keys()
-        key_id, key = keys.create()
+        key_id = uuid4().hex
+        key = AESGCM.generate_key(bit_length=256)
         nonce = os.urandom(12)
         aad = json.dumps([tenant_id, parcel_pseudo_id], separators=(",", ":")).encode()
         payload = json.dumps({"lot_number_cleartext": lot_number, "owner_name_cleartext": owner_name}).encode()
         ciphertext = base64.b64encode(nonce + AESGCM(key).encrypt(nonce, payload, aad)).decode()
         blind_index = hmac.new(key, lot_number.encode(), hashlib.sha256).hexdigest()
         with psycopg.connect(self.dsn) as conn:
+            conn.execute("SET LOCAL synchronous_commit = on")
             self._set_tx_context(conn, tenant_id)
             inserted = conn.execute(
                 """
@@ -442,8 +531,9 @@ class PostGISRepository:
                 (tenant_id, parcel_pseudo_id, blind_index, lot_masked, owner_masked, ciphertext, key_id),
             ).rowcount
             if inserted != 1:
-                keys.destroy(key_id)
                 raise ValueError("PII record already exists")
+            # Do not publish the ciphertext until its key is durable.
+            keys.persist_new(key_id, key)
 
     def _audit_pii(
         self, conn: psycopg.Connection[Any], tenant_id: str, parcel: str, actor: str, role: str, reason: str
@@ -459,17 +549,17 @@ class PostGISRepository:
         )
         return audit_id
 
-    def _lock_pii(self, conn: psycopg.Connection[Any], tenant_id: str, parcel: str) -> tuple[str, str, bool]:
+    def _lock_pii(self, conn: psycopg.Connection[Any], tenant_id: str, parcel: str) -> tuple[str, str, bool, str | None]:
         row = conn.execute(
             """
-            SELECT key_vault_kid, aead_ciphertext_b64, shredded_at IS NOT NULL
+            SELECT key_vault_kid, aead_ciphertext_b64, shredded_at IS NOT NULL, shred_request_audit_id
             FROM owner_pii.parcel_owner_vault WHERE tenant_id = %s AND parcel_pseudo_id = %s FOR UPDATE
             """,
             (tenant_id, parcel),
         ).fetchone()
         if row is None:
             raise KeyError(parcel)
-        return row[0], row[1], row[2]
+        return row[0], row[1], row[2], row[3]
 
     # High-level convenience methods for `api/server.py`
     def provision_tenant(
@@ -527,21 +617,13 @@ class PostGISRepository:
                 """,
                 (tenant_id, subject_site_id, release_id),
             ).fetchone()
-        if site is None:
-            raise LookupError("SUBJECT_SITE_NOT_FOUND_OR_NOT_ENTITLED")
-        subject_lon, subject_lat, region_code = site
-        sales = self.evaluate_sales_evidence(
-            tenant_id=tenant_id,
-            release_id=release_id,
-            subject_lon=subject_lon,
-            subject_lat=subject_lat,
-            radius_m=radius_m,
-            subject_zone=zone_category,
-            subject_land_type=land_type,
-            as_of=as_of,
-            known_at=known_at,
-            region_code=region_code,
-        )
+            if site is None:
+                raise LookupError("SUBJECT_SITE_NOT_FOUND_OR_NOT_ENTITLED")
+            subject_lon, subject_lat, region_code = site
+            sales = self._read_sales_evidence(
+                conn, tenant_id, release_id, subject_lon, subject_lat, radius_m,
+                zone_category, land_type, as_of, known_at, region_code,
+            )
         res = evaluate_valuation_records(
             sales_records=sales,
             tenant_id=tenant_id,
@@ -599,12 +681,14 @@ class PostGISRepository:
                 """
                 SELECT s.site_id, s.region_code, ST_AsBinary(ST_Transform(s.geom, 6677)), t.isolation_mode
                   FROM gis_core.site_point s JOIN gis_core.tenant_catalog t USING (tenant_id)
+                  JOIN gis_core.dataset_release m ON m.release_id = %s AND m.dataset_kind = 'estat_mesh'
+                  LEFT JOIN gis_core.dataset_release r ON r.release_id = %s AND r.dataset_kind = 'road_graph'
                  WHERE s.tenant_id = %s AND s.site_id = ANY(%s)
                    AND s.site_role IN ('existing_store', 'candidate_store', 'competitor_store')
-                   AND gis_core.has_region_entitlement(%s, s.region_code)
-                   AND (%s::text IS NULL OR gis_core.has_region_entitlement(%s, s.region_code))
+                   AND gis_core.has_region_entitlement(m.release_id, s.region_code)
+                   AND (%s = 'euclidean' OR gis_core.has_region_entitlement(r.release_id, s.region_code))
                 """,
-                (tenant_id, [site_a_id, site_b_id], release_id, road_release_id, road_release_id),
+                (release_id, road_release_id, tenant_id, [site_a_id, site_b_id], geometry_mode),
             ).fetchall()
             sites = {row[0]: row for row in available}
             if site_a_id not in sites or site_b_id not in sites:
@@ -615,9 +699,8 @@ class PostGISRepository:
                 raise ValueError("CATCHMENT_SITES_MUST_SHARE_REGION")
             mesh_rows = conn.execute(
                 """
-                SELECT mesh_code, grid_row, grid_col, CASE WHEN NOT is_confidential THEN population END,
-                       ST_AsBinary(ST_Transform(geom, 6677))
-                  FROM gis_core.mesh_stat WHERE release_id = %s AND region_code = %s
+                SELECT mesh_code, grid_row, grid_col, population, ST_AsBinary(ST_Transform(geom, 6677))
+                  FROM gis_core.read_entitled_mesh(%s, %s)
                  ORDER BY mesh_code
                 """,
                 (release_id, region_code),
@@ -658,15 +741,14 @@ class PostGISRepository:
         }, idempotency_key))
 
     def run_is_entitled(self, tenant_id: str, run: dict[str, Any], purpose: str) -> bool:
-        region = run.get("region_code")
-        releases = [run["release_id"], *([run["road_release_id"]] if run.get("road_release_id") else [])]
-        if not region:
-            return False
         with psycopg.connect(self.dsn) as conn:
             self._set_tx_context(conn, tenant_id)
             row = conn.execute(
-                "SELECT bool_and(gis_core.verify_entitlement_scope(release_id, %s, %s)) FROM unnest(%s::text[]) r(release_id)",
-                (region, purpose, releases),
+                """
+                SELECT gis_core.analysis_run_is_entitled(run_kind, release_id, result_json, %s)
+                  FROM gis_core.analysis_run WHERE tenant_id = %s AND run_id = %s
+                """,
+                (purpose, tenant_id, run["run_id"]),
             ).fetchone()
             return bool(row and row[0])
 
@@ -680,14 +762,12 @@ class PostGISRepository:
         table, identifier = layers[layer]
         with psycopg.connect(self.dsn) as conn:
             self._set_tx_context(conn, tenant_id)
-            allowed = conn.execute(
-                "SELECT gis_core.verify_entitlement_scope(%s, %s, 'tile', %s)", (release_id, region, z)
-            ).fetchone()
-            if not allowed or not allowed[0]:
-                raise PermissionError("TILE_NOT_ENTITLED")
             row = conn.execute(
                 sql.SQL("""
-                    WITH envelope AS (SELECT ST_TileEnvelope(%s, %s, %s) AS bounds),
+                    WITH entitlement AS MATERIALIZED (
+                        SELECT gis_core.verify_entitlement_scope(%s, %s, 'tile', %s) AS allowed
+                    ),
+                    envelope AS (SELECT ST_TileEnvelope(%s, %s, %s) AS bounds),
                     features AS (
                         SELECT {identifier} AS feature_id,
                                ST_AsMVTGeom(ST_Transform(geom, 3857), bounds, 4096, 0) AS geom
@@ -695,13 +775,20 @@ class PostGISRepository:
                          WHERE release_id = %s AND region_code = %s
                            AND geom && ST_Transform(bounds, 4326)
                     )
-                    SELECT ST_AsMVT(features, %s, 4096, 'geom') FROM features
+                    SELECT allowed, CASE WHEN allowed THEN (
+                        SELECT ST_AsMVT(features, %s, 4096, 'geom') FROM features
+                    ) END
+                    FROM entitlement
                 """).format(identifier=sql.Identifier(identifier), table=sql.Identifier(table)),
-                (z, x, y, release_id, region, layer),
+                (release_id, region, z, z, x, y, release_id, region, layer),
             ).fetchone()
             if row is None:
                 raise RuntimeError("MVT query returned no result")
-            return bytes(row[0])
+            if not row[0]:
+                raise PermissionError("TILE_NOT_ENTITLED")
+            if row[1] is None:
+                raise RuntimeError("Entitled MVT query returned no payload")
+            return bytes(row[1])
 
     def submit_review(
         self,
@@ -735,6 +822,10 @@ class PostGISRepository:
                 comment=comment,
                 actor_role=actor_role,
             )
+        except psycopg.errors.InsufficientPrivilege as exc:
+            if exc.diag.message_primary == "RUN_REVIEW_NOT_ENTITLED":
+                raise LookupError(run_id) from exc
+            raise
         except psycopg.errors.RaiseException as exc:
             code = (exc.diag.message_primary or "").partition(":")[0]
             if code in {"SOD_SELF_APPROVAL_FORBIDDEN", "RUN_ALREADY_REVIEWED", "UNFROZEN_RELEASE_REVIEW_FORBIDDEN"}:
@@ -751,16 +842,14 @@ class PostGISRepository:
     ) -> dict[str, Any]:
         if actor_role not in {"LICENSED_APPRAISER", "PRIVACY_OFFICER"} or len(access_reason.strip()) < 5:
             raise PermissionError("PII_DECRYPT_FORBIDDEN")
-        keys = self._keys()
         with psycopg.connect(self.dsn) as conn:
             self._set_tx_context(conn, tenant_id, actor_id, actor_role)
-            key_id, ciphertext, shredded = self._lock_pii(conn, tenant_id, parcel_pseudo_id)
+            key_id, ciphertext, shredded, request_audit_id = self._lock_pii(conn, tenant_id, parcel_pseudo_id)
             if shredded:
                 raise PiiShreddedError("Parcel PII was erased")
-            try:
-                key = keys.get(key_id)
-            except FileNotFoundError as exc:
-                raise PiiShreddedError("Parcel key is no longer available") from exc
+            if request_audit_id is not None:
+                raise PiiErasurePendingError("Parcel PII is pending erasure")
+            key = self._keys().get(key_id)
             payload = base64.b64decode(ciphertext, validate=True)
             aad = json.dumps([tenant_id, parcel_pseudo_id], separators=(",", ":")).encode()
             plaintext = json.loads(AESGCM(key).decrypt(payload[:12], payload[12:], aad))
@@ -778,28 +867,56 @@ class PostGISRepository:
     ) -> dict[str, Any]:
         if actor_role != "PRIVACY_OFFICER" or len(reason.strip()) < 5:
             raise PermissionError("PII_SHRED_FORBIDDEN")
-        keys = self._keys()
-        with psycopg.connect(self.dsn) as conn:
-            self._set_tx_context(conn, tenant_id, actor_id, actor_role)
-            key_id, _, shredded = self._lock_pii(conn, tenant_id, parcel_pseudo_id)
-            if shredded:
-                raise PiiShreddedError("Parcel PII was already erased")
-            keys.destroy(key_id)
-            conn.execute(
-                """
-                UPDATE owner_pii.parcel_owner_vault
-                   SET aead_ciphertext_b64 = 'SHREDDED', lot_number_hmac = 'SHREDDED',
-                       lot_number_masked = 'SHREDDED', owner_name_masked = 'SHREDDED',
-                       shredded_at = clock_timestamp()
-                 WHERE tenant_id = %s AND parcel_pseudo_id = %s
-                """,
-                (tenant_id, parcel_pseudo_id),
-            )
-            audit_id = self._audit_pii(conn, tenant_id, parcel_pseudo_id, actor_id, actor_role, f"CRYPTO_SHRED: {reason.strip()}")
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("SET synchronous_commit = on")
+            with conn.transaction():
+                self._set_tx_context(conn, tenant_id, actor_id, actor_role)
+                key_id, _, shredded, request_audit_id = self._lock_pii(conn, tenant_id, parcel_pseudo_id)
+                if shredded:
+                    raise PiiShreddedError("Parcel PII was already erased")
+                if request_audit_id is None:
+                    request_audit_id = self._audit_pii(
+                        conn, tenant_id, parcel_pseudo_id, actor_id, actor_role, f"CRYPTO_SHRED_REQUEST: {reason.strip()}",
+                    )
+                    conn.execute(
+                        """
+                        UPDATE owner_pii.parcel_owner_vault SET shred_request_audit_id = %s
+                         WHERE tenant_id = %s AND parcel_pseudo_id = %s
+                        """,
+                        (request_audit_id, tenant_id, parcel_pseudo_id),
+                    )
+
+            # The request and its outbox entry must survive a failure after filesystem deletion.
+            with conn.transaction():
+                self._set_tx_context(conn, tenant_id, actor_id, actor_role)
+                locked_key_id, _, shredded, locked_request_id = self._lock_pii(conn, tenant_id, parcel_pseudo_id)
+                if shredded:
+                    raise PiiShreddedError("Parcel PII was already erased")
+                if (locked_key_id, locked_request_id) != (key_id, request_audit_id):
+                    raise KeyStoreUnavailable("Parcel erasure request changed before completion")
+                try:
+                    self._keys().destroy(locked_key_id)
+                except OSError as exc:
+                    raise KeyStoreUnavailable("Parcel key deletion could not be confirmed") from exc
+                conn.execute(
+                    """
+                    UPDATE owner_pii.parcel_owner_vault
+                       SET aead_ciphertext_b64 = 'SHREDDED', lot_number_hmac = 'SHREDDED',
+                           lot_number_masked = 'SHREDDED', owner_name_masked = 'SHREDDED',
+                           shredded_at = clock_timestamp()
+                     WHERE tenant_id = %s AND parcel_pseudo_id = %s
+                    """,
+                    (tenant_id, parcel_pseudo_id),
+                )
+                audit_id = self._audit_pii(
+                    conn, tenant_id, parcel_pseudo_id, actor_id, actor_role,
+                    f"CRYPTO_SHRED: {reason.strip()} (request {request_audit_id})",
+                )
         return {
             "shredded": True,
             "parcel_pseudo_id": parcel_pseudo_id,
             "audit_id": audit_id,
+            "request_audit_id": request_audit_id,
             "audit_backend": "postgresql",
             "ledger_receipt_id": None,
         }
@@ -809,18 +926,30 @@ class PostGISRepository:
             self._set_tx_context(conn, tenant_id)
             rev_rows = conn.execute(
                 """
-                SELECT review_id, tenant_id, run_id, created_by, reviewer_id, decision, comment, ledger_receipt_id, reviewed_at
-                  FROM gis_core.run_review
-                 WHERE tenant_id = %s
+                SELECT r.review_id, r.tenant_id, r.run_id, r.created_by, r.reviewer_id, r.decision, r.comment, r.reviewed_at,
+                       CASE WHEN o.verified_at IS NOT NULL THEN 'verified'
+                            WHEN o.transaction_id IS NOT NULL THEN 'submitted'
+                            WHEN o.event_id IS NOT NULL THEN 'pending' ELSE 'not_anchored' END,
+                       CASE WHEN o.verified_at IS NOT NULL THEN o.transaction_id END
+                  FROM gis_core.run_review r
+                  LEFT JOIN gis_audit.ledger_outbox o
+                    ON o.tenant_id = r.tenant_id AND o.event_type = 'review' AND o.event_id = r.review_id
+                 WHERE r.tenant_id = %s
                  ORDER BY reviewed_at DESC
                 """,
                 (tenant_id,),
             ).fetchall()
             pii_rows = conn.execute(
                 """
-                SELECT audit_id::text, tenant_id, parcel_pseudo_id, actor_id, actor_role, access_reason, ledger_receipt_id, accessed_at
-                  FROM owner_pii.pii_decryption_audit
-                 WHERE tenant_id = %s
+                SELECT p.audit_id, p.tenant_id, p.parcel_pseudo_id, p.actor_id, p.actor_role, p.access_reason, p.accessed_at,
+                       CASE WHEN o.verified_at IS NOT NULL THEN 'verified'
+                            WHEN o.transaction_id IS NOT NULL THEN 'submitted'
+                            WHEN o.event_id IS NOT NULL THEN 'pending' ELSE 'not_anchored' END,
+                       CASE WHEN o.verified_at IS NOT NULL THEN o.transaction_id END
+                  FROM owner_pii.pii_decryption_audit p
+                  LEFT JOIN gis_audit.ledger_outbox o
+                    ON o.tenant_id = p.tenant_id AND o.event_type = 'pii_access' AND o.event_id = p.audit_id
+                 WHERE p.tenant_id = %s
                  ORDER BY accessed_at DESC
                 """,
                 (tenant_id,),
@@ -835,7 +964,9 @@ class PostGISRepository:
                     "decision": r[5],
                     "comment": r[6],
                     "ledger_receipt_id": None,
-                    "reviewed_at": r[8].isoformat() if hasattr(r[8], "isoformat") else str(r[8]),
+                    "reviewed_at": r[7].isoformat(),
+                    "ledger_anchor_status": r[8],
+                    "ledger_transaction_id": r[9],
                 }
                 for r in rev_rows
             ]
@@ -848,7 +979,9 @@ class PostGISRepository:
                     "actor_role": r[4],
                     "access_reason": r[5],
                     "ledger_receipt_id": None,
-                    "accessed_at": r[7].isoformat() if hasattr(r[7], "isoformat") else str(r[7]),
+                    "accessed_at": r[6].isoformat(),
+                    "ledger_anchor_status": r[7],
+                    "ledger_transaction_id": r[8],
                 }
                 for r in pii_rows
             ]

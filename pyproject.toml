@@ -10,6 +10,9 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
+  "azure-confidentialledger==1.1.1",
+  "azure-identity==1.27.1",
+  "azure-keyvault-keys==4.12.0",
   "psycopg[binary]==3.2.6",
   "cryptography==51.0.1",
   "shapely==2.0.7",
@@ -32,7 +35,10 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["api*", "routing*", "jobs*", "migration*"]
+include = ["api*", "routing*", "jobs*", "migration*", "fixtures"]
+
+[tool.setuptools.package-data]
+fixtures = ["reference_geometries.json"]
 
 [tool.ruff]
 line-length = 120

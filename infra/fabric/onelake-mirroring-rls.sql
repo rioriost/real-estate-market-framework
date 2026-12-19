@@ -1,4 +1,5 @@
 -- Apply as the publication owner. Never mirror tenant-scoped raw rows or JSON.
+-- Record the reviewed preview digest before materializing through migration 008's publisher function.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'pub_fabric_onelake_gis') THEN

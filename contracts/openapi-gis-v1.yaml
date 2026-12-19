@@ -5,7 +5,9 @@ info:
   description: >
     Synchronous PostGIS endpoints. JWT tid and sub establish tenant and actor;
     any supplied X-Tenant-Id must match tid. The /v1/valuations/runs and
-    /v1/catchments/runs aliases remain available.
+    /v1/catchments/runs aliases remain available. Ledger anchoring of new
+    PostgreSQL audit records is asynchronous. JSON errors use an error code
+    and may include a message; POST payloads are limited to 1 MiB.
 security: [{Bearer: []}]
 paths:
   /v1/valuations:
@@ -21,19 +23,35 @@ paths:
               type: object
               required: [subject_site_id]
               properties:
-                subject_site_id: {type: string}
-                release_id: {type: string, default: rel-2026-q4}
-                as_of: {type: string, format: date}
-                known_at: {type: string, format: date}
-                radius_m: {type: number, exclusiveMinimum: 0}
-                area_m2: {type: number, exclusiveMinimum: 0}
-                zone_category: {type: string, enum: [residential, commercial, industrial]}
-                land_type: {type: string, enum: [vacant_land, land_with_building]}
+                subject_site_id: {type: string, pattern: '\S'}
+                release_id: {type: string, pattern: '\S', default: rel-2026-q4}
+                as_of: {type: string, format: date, default: '2026-10-01'}
+                known_at: {type: string, format: date, default: '2026-10-01'}
+                radius_m: {type: number, exclusiveMinimum: 0, default: 600}
+                area_m2: {type: number, exclusiveMinimum: 0, default: 150}
+                zone_category: {type: string, enum: [residential, commercial, industrial], default: residential}
+                land_type: {type: string, enum: [vacant_land, land_with_building], default: vacant_land}
       responses:
         '200': {description: Valuation result or insufficient evidence}
-        '400': {description: Invalid input}
-        '404': {description: Subject missing or not entitled}
-        '409': {description: Idempotency key conflict}
+        '400':
+          description: Invalid JSON or valuation parameters (including numeric overflow), or missing PostGIS subject ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [INVALID_JSON_PAYLOAD, INVALID_VALUATION_PARAMETERS, SUBJECT_SITE_REQUIRED]}}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {$ref: '#/components/responses/PrincipalForbidden'}
+        '404':
+          description: Subject or its input release is unavailable within the current entitlement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {const: SUBJECT_SITE_NOT_FOUND_OR_NOT_ENTITLED}}
+        '409': {$ref: '#/components/responses/IdempotencyConflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/catchments:
     post:
       operationId: createCatchmentRun
@@ -49,17 +67,21 @@ paths:
               properties:
                 site_a_id: {type: string}
                 site_b_id: {type: string}
-                release_id: {type: string, description: Census mesh release; defaults to the current tenant publication}
-                road_release_id: {type: string, description: Road release for network mode; defaults to the current tenant publication}
+                release_id: {type: string, description: Census release of kind estat_mesh; defaults to the current tenant publication}
+                road_release_id: {type: string, description: Release of kind road_graph for network mode; defaults to the current tenant publication}
                 cutoff_minutes: {type: integer, minimum: 1, maximum: 120, default: 10}
                 geometry_mode: {type: string, enum: [network, euclidean], default: network}
                 interpolation_mode: {type: string, enum: [centroid, areal_polygon], default: centroid}
                 bridge_open: {type: boolean, default: true}
       responses:
         '200': {description: Catchment result; confidential mesh populations and contributions are null}
-        '400': {description: Invalid catchment parameters}
-        '404': {description: Sites or entitled releases unavailable}
-        '409': {description: Idempotency key conflict}
+        '400': {description: Invalid JSON or catchment parameters}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {$ref: '#/components/responses/PrincipalForbidden'}
+        '404': {description: Sites or entitled releases of the required kinds unavailable}
+        '409': {$ref: '#/components/responses/IdempotencyConflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}:
     parameters: [{$ref: '#/components/parameters/RunId'}]
     get:
@@ -67,7 +89,10 @@ paths:
       summary: Retrieve persisted run status and result
       responses:
         '200': {description: Analysis run detail}
-        '404': {description: Run missing or not entitled}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {$ref: '#/components/responses/PrincipalForbidden'}
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}/evidence:
     parameters: [{$ref: '#/components/parameters/RunId'}]
     get:
@@ -75,7 +100,10 @@ paths:
       summary: Retrieve comparable decisions or mesh contributions with release provenance
       responses:
         '200': {description: Evidence records}
-        '404': {description: Run missing or not entitled}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {$ref: '#/components/responses/PrincipalForbidden'}
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}/reviews:
     parameters: [{$ref: '#/components/parameters/RunId'}]
     post:
@@ -91,9 +119,34 @@ paths:
                 comment: {type: string}
       responses:
         '200': {description: PostgreSQL audit record; ledger_receipt_id is null}
-        '403': {description: Missing LICENSED_APPRAISER role}
-        '404': {description: Run missing or not entitled}
-        '409': {description: Self-review, already reviewed, or frozen-release requirement not met}
+        '400':
+          description: Invalid JSON, decision, or comment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [INVALID_JSON_PAYLOAD, INVALID_REVIEW_DECISION, INVALID_REVIEW_COMMENT]}}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403':
+          description: Principal binding failed, LICENSED_APPRAISER role is missing, or a demo run belongs to a different tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error:
+                    enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING, REVIEW_ROLE_FORBIDDEN, CROSS_TENANT_RUN_FORBIDDEN]
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '409':
+          description: Self-review, already reviewed, or frozen-release requirement not met
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error: {enum: [SOD_SELF_APPROVAL_FORBIDDEN, RUN_ALREADY_REVIEWED, UNFROZEN_RELEASE_REVIEW_FORBIDDEN]}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}/exports:
     parameters: [{$ref: '#/components/parameters/RunId'}]
     post:
@@ -105,12 +158,35 @@ paths:
             schema:
               type: object
               properties:
-                format: {const: report}
+                format: {const: report, default: report}
       responses:
         '200': {description: JSON object with format and run}
-        '400': {description: Unsupported format}
-        '403': {description: Export prohibited or run unapproved}
-        '404': {description: Run missing}
+        '400':
+          description: Invalid JSON or unsupported export format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [INVALID_JSON_PAYLOAD, UNSUPPORTED_EXPORT_FORMAT]}}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403':
+          description: Principal binding failed, or a query-visible run is not approved or not entitled for export
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error: {enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING, EXPORT_NOT_ENTITLED_OR_UNAPPROVED]}
+        '404': {$ref: '#/components/responses/RunNotFound'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '501':
+          description: Export is unavailable in demo mode
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {const: EXPORT_REQUIRES_POSTGIS}}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/tiles/{layer}/{z}/{x}/{y}.mvt:
     get:
       operationId: getVectorTile
@@ -124,12 +200,18 @@ paths:
         - {name: region_code, in: query, required: true, schema: {type: string}}
       responses:
         '200':
-          description: Binary MVT
+          description: Binary MVT, with an empty body if the authorized tile contains no features
+          headers:
+            Cache-Control:
+              schema: {type: string, const: 'private, no-store'}
           content:
             application/vnd.mapbox-vector-tile:
               schema: {type: string, format: binary}
         '400': {description: Invalid tile parameters}
-        '403': {description: Tile outside dataset entitlement}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {description: Principal binding failed or requested region or zoom is outside the current dataset entitlement}
+        '501': {description: Demo mode cannot serve PostGIS tiles (TILES_REQUIRE_POSTGIS)}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/pii/decrypt:
     post:
       operationId: decryptPii
@@ -142,17 +224,45 @@ paths:
               type: object
               required: [parcel_pseudo_id, access_reason]
               properties:
-                parcel_pseudo_id: {type: string}
-                access_reason: {type: string, minLength: 5}
+                parcel_pseudo_id: {type: string, pattern: '\S'}
+                access_reason: {type: string, minLength: 5, description: At least five characters after trimming whitespace}
       responses:
         '200': {description: Cleartext and PostgreSQL audit ID; ledger_receipt_id is null}
-        '403': {description: Missing privileged role or meaningful reason}
-        '410': {description: Key erased or no longer available}
-        '503': {description: PII backend unavailable}
+        '400':
+          description: Invalid JSON or missing or invalid parcel ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [INVALID_JSON_PAYLOAD, PARCEL_ID_REQUIRED]}}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403':
+          description: Principal binding failed, or the request lacks a privileged role or a meaningful string reason
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error: {enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING, PII_DECRYPT_FORBIDDEN]}
+        '404': {$ref: '#/components/responses/ParcelNotFound'}
+        '409':
+          description: An accepted erasure request blocks release of cleartext
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {const: PII_ERASURE_PENDING}}
+        '410': {$ref: '#/components/responses/ParcelErased'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '503':
+          description: Database is not configured, or the key, key volume, Key Vault, or database is unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PiiUnavailable'}
   /v1/pii/shred:
     post:
       operationId: shredPii
-      summary: Erase a parcel key as PRIVACY_OFFICER
+      summary: Erase a parcel key envelope as PRIVACY_OFFICER without deleting the Key Vault KEK
       requestBody:
         required: true
         content:
@@ -161,26 +271,164 @@ paths:
               type: object
               required: [parcel_pseudo_id, reason]
               properties:
-                parcel_pseudo_id: {type: string}
-                reason: {type: string, minLength: 5}
+                parcel_pseudo_id: {type: string, pattern: '\S'}
+                reason: {type: string, minLength: 5, description: At least five characters after trimming whitespace}
       responses:
-        '200': {description: Erasure result with PostgreSQL audit ID}
-        '403': {description: Missing PRIVACY_OFFICER role}
-        '503': {description: PII backend unavailable}
+        '200':
+          description: Key deletion completed; PostGIS records both request and completion audits.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shredded, parcel_pseudo_id, audit_id]
+                properties:
+                  shredded: {const: true}
+                  parcel_pseudo_id: {type: string}
+                  audit_id: {type: string, description: Erasure completion audit ID}
+                  request_audit_id: {type: string, description: Original erasure request audit ID in PostGIS mode}
+        '400':
+          description: Invalid JSON or missing or invalid parcel ID or erasure reason
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [INVALID_JSON_PAYLOAD, PARCEL_ID_AND_ERASURE_REASON_REQUIRED]}}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403':
+          description: Principal binding failed or PRIVACY_OFFICER role is missing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error: {enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING, PII_SHRED_FORBIDDEN]}
+        '404': {$ref: '#/components/responses/ParcelNotFound'}
+        '410': {$ref: '#/components/responses/ParcelErased'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '503':
+          description: Database is not configured, or key deletion could not be confirmed; retry the same parcel to resume any committed request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PiiUnavailable'}
   /v1/audit-logs:
     get:
       operationId: listTenantAudit
       summary: List audit records for the JWT tenant as COMPLIANCE_AUDITOR or PRIVACY_OFFICER
       responses:
-        '200': {description: Tenant review and PII access audit records}
-        '403': {description: Missing audit role or tenant mismatch}
+        '200':
+          description: Tenant review and PII access audit records, with Ledger anchoring status in PostGIS mode
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reviews, pii_audit_logs]
+                properties:
+                  reviews:
+                    type: array
+                    items: {$ref: '#/components/schemas/AuditAnchor'}
+                  pii_audit_logs:
+                    type: array
+                    items: {$ref: '#/components/schemas/AuditAnchor'}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {description: Missing audit role or principal binding failed}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/ai/nl-filter:
     post:
       operationId: parseNaturalLanguageFilter
       summary: Translate supported terms into a filter object without executing SQL
       responses:
         '200': {description: Filter object}
+        '400': {description: Invalid JSON (INVALID_JSON_PAYLOAD)}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {$ref: '#/components/responses/PrincipalForbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '503': {$ref: '#/components/responses/DatabaseUnavailable'}
 components:
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error: {type: string}
+        message: {type: string}
+        ready: {const: false, description: Included when the backend is not configured}
+    PiiUnavailable:
+      $ref: '#/components/schemas/Error'
+      properties: {error: {enum: [DATABASE_NOT_CONFIGURED, PII_UNAVAILABLE]}}
+    AuditAnchor:
+      type: object
+      description: Audit record with additional review or PII audit fields; demo records omit Ledger status.
+      properties:
+        ledger_receipt_id:
+          type: 'null'
+          description: Legacy field; an unverified receipt ID is never returned.
+        ledger_anchor_status:
+          type: string
+          enum: [not_anchored, pending, submitted, verified]
+        ledger_transaction_id:
+          type: [string, 'null']
+          description: Ledger lookup ID, returned only after proof verification. Not the receipt itself.
+  responses:
+    AuthenticationRequired:
+      description: Missing or invalid bearer JWT
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              error:
+                enum: [MISSING_BEARER_TOKEN, INVALID_JWT_FORMAT, INVALID_JWT_ENCODING, INVALID_JWT_SIGNATURE, UNSUPPORTED_JWT_ALG, INVALID_JWT_CLAIMS, EXPIRED_JWT_TOKEN]
+    PrincipalForbidden:
+      description: Principal binding failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              error: {enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING]}
+    IdempotencyConflict:
+      description: Idempotency key was reused with different valuation or catchment inputs
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: IDEMPOTENCY_PAYLOAD_MISMATCH}}
+    PayloadTooLarge:
+      description: Request body exceeds 1 MiB
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: PAYLOAD_TOO_LARGE}}
+    RunNotFound:
+      description: Run not found in the tenant's query entitlement
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: RUN_NOT_FOUND}}
+    ParcelNotFound:
+      description: Parcel not found in the tenant's scope
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: PARCEL_NOT_FOUND}}
+    ParcelErased:
+      description: Parcel was recorded as erased
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: PII_CRYPTO_SHREDDED}}
+    DatabaseUnavailable:
+      description: Database is not configured or the backend operation failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {enum: [DATABASE_NOT_CONFIGURED, DATABASE_UNAVAILABLE]}}
   parameters:
     RunId: {name: run_id, in: path, required: true, schema: {type: string}}
     IdempotencyKey: {name: Idempotency-Key, in: header, schema: {type: string}}

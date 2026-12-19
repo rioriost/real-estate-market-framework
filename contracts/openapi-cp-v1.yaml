@@ -14,8 +14,15 @@ paths:
       summary: List registered tenants and their configured isolation modes
       responses:
         '200': {description: List of tenants}
-        '401': {description: Authentication required}
-        '403': {description: Missing PLATFORM_ADMIN role}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {$ref: '#/components/responses/PlatformForbidden'}
+        '503':
+          description: Catalog database is not configured or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [DATABASE_NOT_CONFIGURED, DATABASE_UNAVAILABLE]}}
     post:
       operationId: registerTenant
       summary: Register a tenant using the separate platform database connection
@@ -27,15 +34,62 @@ paths:
               type: object
               required: [tenant_id, display_name]
               properties:
-                tenant_id: {type: string}
-                display_name: {type: string}
+                tenant_id: {type: string, pattern: '\S'}
+                display_name: {type: string, pattern: '\S'}
                 isolation_mode: {type: string, enum: [DEPLOYMENT_STAMP, SHARED_RLS], default: DEPLOYMENT_STAMP}
                 fabric_mirror_enabled: {type: boolean, default: false, description: Catalog preference, not verified mirroring status}
       responses:
         '201': {description: Catalog registration succeeded}
-        '401': {description: Authentication required}
-        '403': {description: Missing PLATFORM_ADMIN role}
-        '503': {description: Platform database operation unavailable}
+        '400':
+          description: Invalid JSON, tenant ID, display name, isolation mode, or Fabric catalog preference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error: {enum: [INVALID_JSON_PAYLOAD, TENANT_ID_AND_DISPLAY_NAME_REQUIRED, INVALID_ISOLATION_MODE, INVALID_FABRIC_PREFERENCE]}
+        '401': {$ref: '#/components/responses/AuthenticationRequired'}
+        '403': {$ref: '#/components/responses/PlatformForbidden'}
+        '413':
+          description: Request body exceeds 1 MiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {const: PAYLOAD_TOO_LARGE}}
+        '503':
+          description: Database is not configured or the separate platform database could not register the tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [DATABASE_NOT_CONFIGURED, TENANT_REGISTRATION_UNAVAILABLE]}}
 components:
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error: {type: string}
+        message: {type: string}
+        ready: {const: false, description: Included when the backend is not configured}
+  responses:
+    AuthenticationRequired:
+      description: Missing or invalid bearer JWT
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              error:
+                enum: [MISSING_BEARER_TOKEN, INVALID_JWT_FORMAT, INVALID_JWT_ENCODING, INVALID_JWT_SIGNATURE, UNSUPPORTED_JWT_ALG, INVALID_JWT_CLAIMS, EXPIRED_JWT_TOKEN]
+    PlatformForbidden:
+      description: PLATFORM_ADMIN role is missing or supplied principal headers conflict with JWT claims
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {enum: [ROLE_FORBIDDEN, PRINCIPAL_CLAIM_MISMATCH]}}
   securitySchemes:
     Bearer: {type: http, scheme: bearer, bearerFormat: JWT}

@@ -18,9 +18,11 @@ CREATE TABLE IF NOT EXISTS gis_core.dataset_release (
     srid                INTEGER NOT NULL CHECK (srid IN (4326, 6668, 6677, 3857)),
     raw_sha256          TEXT NOT NULL,
     is_frozen           BOOLEAN NOT NULL DEFAULT TRUE,
+    stage_status        TEXT CHECK (stage_status IN ('sealed', 'legacy_unverified')),
     valid_from          DATE NOT NULL,
     published_at        DATE NOT NULL,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT dataset_release_id_kind_key UNIQUE (release_id, dataset_kind)
 );
 
 CREATE TABLE IF NOT EXISTS gis_core.dataset_entitlement (
@@ -66,7 +68,7 @@ CREATE TABLE IF NOT EXISTS gis_core.sale_record (
 );
 
 CREATE TABLE IF NOT EXISTS gis_core.mesh_stat (
-    release_id          TEXT NOT NULL REFERENCES gis_core.dataset_release(release_id),
+    release_id          TEXT NOT NULL,
     mesh_code           TEXT NOT NULL,
     region_code         TEXT NOT NULL,
     grid_row            INTEGER NOT NULL,
@@ -75,7 +77,29 @@ CREATE TABLE IF NOT EXISTS gis_core.mesh_stat (
     households          INTEGER NOT NULL DEFAULT 0 CHECK (households >= 0),
     is_confidential     BOOLEAN NOT NULL DEFAULT FALSE,
     geom                geometry(Polygon, 4326) NOT NULL,
-    PRIMARY KEY (release_id, mesh_code)
+    dataset_kind        TEXT NOT NULL DEFAULT 'estat_mesh',
+    PRIMARY KEY (release_id, mesh_code),
+    CONSTRAINT mesh_stat_dataset_kind_check CHECK (dataset_kind = 'estat_mesh'),
+    CONSTRAINT mesh_stat_release_kind_fkey
+        FOREIGN KEY (release_id, dataset_kind) REFERENCES gis_core.dataset_release (release_id, dataset_kind)
+);
+
+CREATE TABLE IF NOT EXISTS gis_core.road_edge (
+    release_id          TEXT NOT NULL,
+    edge_id             TEXT NOT NULL,
+    region_code         TEXT NOT NULL,
+    from_node           TEXT NOT NULL,
+    to_node             TEXT NOT NULL,
+    travel_minutes      NUMERIC(10, 4) NOT NULL CHECK (travel_minutes > 0),
+    bidirectional       BOOLEAN NOT NULL DEFAULT TRUE,
+    is_bridge           BOOLEAN NOT NULL DEFAULT FALSE,
+    geom                geometry(LineString, 4326) NOT NULL CHECK (NOT ST_IsEmpty(geom) AND ST_NPoints(geom) >= 2),
+    dataset_kind        TEXT NOT NULL DEFAULT 'road_graph',
+    PRIMARY KEY (release_id, edge_id),
+    CHECK (from_node <> to_node),
+    CONSTRAINT road_edge_dataset_kind_check CHECK (dataset_kind = 'road_graph'),
+    CONSTRAINT road_edge_release_kind_fkey
+        FOREIGN KEY (release_id, dataset_kind) REFERENCES gis_core.dataset_release (release_id, dataset_kind)
 );
 
 -- 3. Immutable Analysis Run, Comparable Evidence, Catchment Contributions & Reviews
@@ -89,6 +113,7 @@ CREATE TABLE IF NOT EXISTS gis_core.analysis_run (
     known_at            DATE NOT NULL,
     release_id          TEXT NOT NULL REFERENCES gis_core.dataset_release(release_id),
     rule_version        TEXT NOT NULL,
+    -- Approved and rejected states require a matching review via the foreign key in migration 012.
     status              TEXT NOT NULL CHECK (status IN ('completed', 'insufficient_evidence', 'unreachable_road', 'approved', 'rejected')),
     created_by          TEXT NOT NULL,
     result_json         JSONB NOT NULL,
@@ -97,6 +122,7 @@ CREATE TABLE IF NOT EXISTS gis_core.analysis_run (
     UNIQUE (tenant_id, idempotency_key)
 );
 
+-- Migration 013 projects these evidence rows and mesh contributions from analysis_run.result_json.
 CREATE TABLE IF NOT EXISTS gis_core.comparable_evidence (
     tenant_id           TEXT NOT NULL,
     run_id              TEXT NOT NULL,
@@ -147,5 +173,6 @@ CREATE TABLE IF NOT EXISTS owner_pii.parcel_owner_vault (
     aead_ciphertext_b64     TEXT NOT NULL,
     key_vault_kid           TEXT NOT NULL,
     shredded_at             TIMESTAMPTZ,
+    shred_request_audit_id  TEXT, -- Audit reference and guarded transitions are enforced by migration 010.
     PRIMARY KEY (tenant_id, parcel_pseudo_id)
 );

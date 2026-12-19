@@ -33,7 +33,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from api.demo.fixtures_repo import DEMO_FIXTURES_REPO, PiiShreddedError
 from api.engine import evaluate_valuation_case, translate_nl_to_dsl
-from api.repositories.postgis_repo import PostgisRepository
+from api.repositories.postgis_repo import PiiErasurePendingError, PostgisRepository
 from api.security.pii_keys import KeyStoreUnavailable
 from api.security.principal import (
     Principal,
@@ -268,12 +268,15 @@ class GisApiHandler(BaseHTTPRequestHandler):
         if parsed.path in ("/cp/v1/tenants", "/control-plane/v1/tenants"):
             if self._principal(roles={"PLATFORM_ADMIN"}, platform=True) is None:
                 return
-            new_id = str(body.get("tenant_id") or f"tenant-{int(datetime.now(UTC).timestamp())}").strip()
-            mode = str(body.get("isolation_mode") or "DEPLOYMENT_STAMP").strip()
+            mode = body.get("isolation_mode", "DEPLOYMENT_STAMP")
             if mode not in ("DEPLOYMENT_STAMP", "SHARED_RLS"):
                 self._send_json(400, {"error": "INVALID_ISOLATION_MODE"})
                 return
-            display_name = str(body.get("display_name") or new_id)
+            new_id, display_name = body.get("tenant_id"), body.get("display_name")
+            if not isinstance(new_id, str) or not new_id.strip() or not isinstance(display_name, str) or not display_name.strip():
+                self._send_json(400, {"error": "TENANT_ID_AND_DISPLAY_NAME_REQUIRED"})
+                return
+            new_id = new_id.strip()
             fabric_mirror_enabled = body.get("fabric_mirror_enabled", pg_repo is None)
             if type(fabric_mirror_enabled) is not bool:
                 self._send_json(400, {"error": "INVALID_FABRIC_PREFERENCE"})
@@ -311,52 +314,60 @@ class GisApiHandler(BaseHTTPRequestHandler):
 
             if parsed.path in ("/v1/valuations", "/v1/valuations/runs"):
                 created_by = principal.actor_id
-                as_of = str(body.get("as_of", "2026-10-01"))
-                known_at = str(body.get("known_at", "2026-10-01"))
+                as_of = body.get("as_of", "2026-10-01")
+                known_at = body.get("known_at", "2026-10-01")
+                zone_category = body.get("zone_category", "residential")
+                land_type = body.get("land_type", "vacant_land")
+                release_id = body.get("release_id", "rel-2026-q4")
                 try:
-                    if any(date.fromisoformat(day).isoformat() != day for day in (as_of, known_at)):
+                    if any(not isinstance(day, str) or date.fromisoformat(day).isoformat() != day for day in (as_of, known_at)):
                         raise ValueError("Invalid date")
-                    radius_m = float(body.get("radius_m", 600))
-                    area_m2 = float(body.get("area_m2", 150))
-                    if not all(math.isfinite(value) and value > 0 for value in (radius_m, area_m2)):
-                        raise ValueError("Non-positive or non-finite area or radius")
-                except (ValueError, TypeError):
+                    radius, area = body.get("radius_m", 600), body.get("area_m2", 150)
+                    if not all(type(value) in (int, float) and math.isfinite(value) and value > 0 for value in (radius, area)):
+                        raise ValueError("Invalid area or radius")
+                    radius_m, area_m2 = float(radius), float(area)
+                    if (
+                        zone_category not in ("residential", "commercial", "industrial")
+                        or land_type not in ("vacant_land", "land_with_building")
+                        or not isinstance(release_id, str) or not release_id.strip()
+                    ):
+                        raise ValueError("Invalid category or release")
+                except (ValueError, OverflowError):
                     self._send_json(400, {"error": "INVALID_VALUATION_PARAMETERS"})
                     return
-                zone_category = str(body.get("zone_category", "residential"))
-                land_type = str(body.get("land_type", "vacant_land"))
-                release_id = str(body.get("release_id", "rel-2026-q4"))
 
-                if pg_repo is not None:
-                    subject = body.get("subject_site_id")
-                    if not isinstance(subject, str) or not subject:
-                        self._send_json(400, {"error": "SUBJECT_SITE_REQUIRED"})
-                        return
-                    try:
+                try:
+                    if pg_repo is not None:
+                        subject = body.get("subject_site_id")
+                        if not isinstance(subject, str) or not subject.strip():
+                            self._send_json(400, {"error": "SUBJECT_SITE_REQUIRED"})
+                            return
                         res = pg_repo.run_valuation(
                             tenant_id=tenant_id, as_of=as_of, known_at=known_at, radius_m=radius_m,
                             area_m2=area_m2, zone_category=zone_category, land_type=land_type, release_id=release_id,
                             created_by=created_by, actor_role=principal.role, subject_site_id=subject,
                             idempotency_key=self.headers.get("Idempotency-Key"),
                         )
-                    except LookupError:
-                        self._send_json(404, {"error": "SUBJECT_SITE_NOT_FOUND_OR_NOT_ENTITLED"})
-                        return
-                    except ValueError as exc:
-                        self._send_json(409, {"error": str(exc)})
-                        return
-                else:
-                    res = evaluate_valuation_case(
-                        tenant_id=tenant_id,
-                        as_of=as_of,
-                        known_at=known_at,
-                        radius_m=radius_m,
-                        area_m2=area_m2,
-                        zone_category=zone_category,
-                        land_type=land_type,
-                        release_id=release_id,
-                        created_by=created_by,
-                    )
+                    else:
+                        res = evaluate_valuation_case(
+                            tenant_id=tenant_id, as_of=as_of, known_at=known_at, radius_m=radius_m,
+                            area_m2=area_m2, zone_category=zone_category, land_type=land_type, release_id=release_id,
+                            created_by=created_by,
+                        )
+                except OverflowError:
+                    self._send_json(400, {"error": "INVALID_VALUATION_PARAMETERS"})
+                    return
+                except LookupError:
+                    self._send_json(404, {"error": "SUBJECT_SITE_NOT_FOUND_OR_NOT_ENTITLED"})
+                    return
+                except ValueError as exc:
+                    if str(exc) == "IDEMPOTENCY_PAYLOAD_MISMATCH":
+                        self._send_json(409, {"error": "IDEMPOTENCY_PAYLOAD_MISMATCH"})
+                    else:
+                        self.log_error("Valuation failed: %s", type(exc).__name__)
+                        self._send_json(503, {"error": "DATABASE_UNAVAILABLE"})
+                    return
+                if pg_repo is None:
                     DEMO_FIXTURES_REPO.save_run(res)
                 self._send_json(200, res)
                 return
@@ -446,11 +457,14 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     self._send_json(403, {"error": "REVIEW_ROLE_FORBIDDEN"})
                     return
                 run_id = parts[2]
-                decision = str(body.get("decision", "approved"))
-                if decision not in {"approved", "rejected"}:
+                decision = body.get("decision", "approved")
+                if decision not in ("approved", "rejected"):
                     self._send_json(400, {"error": "INVALID_REVIEW_DECISION"})
                     return
-                comment = str(body.get("comment", "空間証跡および除外理由の妥当性を確認し承認"))
+                comment = body.get("comment", "空間証跡および除外理由の妥当性を確認し承認")
+                if not isinstance(comment, str):
+                    self._send_json(400, {"error": "INVALID_REVIEW_COMMENT"})
+                    return
                 reviewer_id = (
                     principal.actor_id
                     if principal.auth_mode in ("verified_jwt", "jwt")
@@ -548,14 +562,15 @@ class GisApiHandler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/v1/pii/decrypt":
-                reason = str(body.get("access_reason") or "").strip()
+                access_reason = body.get("access_reason")
+                reason = access_reason.strip() if isinstance(access_reason, str) else ""
                 pii_role = next((role for role in ("PRIVACY_OFFICER", "LICENSED_APPRAISER") if role in principal.roles), None)
                 if pii_role is None or len(reason) < 5:
                     self._send_json(
                         403,
                         {
                             "error": "PII_DECRYPT_FORBIDDEN",
-                            "message": "PII復号には LICENSED_APPRAISER ロールおよび5文字以上の監査理由が必要です。",
+                            "message": "PII復号には LICENSED_APPRAISER または PRIVACY_OFFICER ロールと5文字以上の監査理由が必要です。",
                         },
                     )
                     return
@@ -581,6 +596,9 @@ class GisApiHandler(BaseHTTPRequestHandler):
                             actor_role=pii_role,
                             access_reason=reason,
                         )
+                except PiiErasurePendingError:
+                    self._send_json(409, {"error": "PII_ERASURE_PENDING"})
+                    return
                 except PiiShreddedError as exc:
                     self._send_json(
                         410,
@@ -597,7 +615,8 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     self._send_json(403, {"error": "PII_DECRYPT_FORBIDDEN"})
                     return
                 except (KeyStoreUnavailable, OSError, InvalidTag, ValueError, psycopg.Error) as exc:
-                    self.log_error("PII decryption unavailable: %s", type(exc).__name__)
+                    detail = str(exc) if isinstance(exc, KeyStoreUnavailable) else type(exc).__name__
+                    self.log_error("PII decryption unavailable: %s", detail)
                     self._send_json(503, {"error": "PII_UNAVAILABLE"})
                     return
 
@@ -655,7 +674,8 @@ class GisApiHandler(BaseHTTPRequestHandler):
                     self._send_json(403, {"error": "PII_SHRED_FORBIDDEN"})
                     return
                 except (KeyStoreUnavailable, OSError, ValueError, psycopg.Error) as exc:
-                    self.log_error("PII erasure unavailable: %s", type(exc).__name__)
+                    detail = str(exc) if isinstance(exc, KeyStoreUnavailable) else type(exc).__name__
+                    self.log_error("PII erasure unavailable: %s", detail)
                     self._send_json(503, {"error": "PII_UNAVAILABLE"})
                     return
 

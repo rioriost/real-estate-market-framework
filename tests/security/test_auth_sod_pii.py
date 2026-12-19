@@ -11,8 +11,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from typing import Any
+from unittest.mock import Mock
 
+import psycopg
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -24,6 +27,8 @@ from api.demo.fixtures_repo import (
     PiiShreddedError,
     load_reference_fixtures,
 )
+from api.repositories.postgis_repo import PiiErasurePendingError
+from api.security.pii_keys import KeyStoreUnavailable
 from api.security.principal import (
     PrincipalAuthError,
     authenticate_principal,
@@ -357,6 +362,10 @@ def test_http_api_server_end_to_end_and_negative_paths(monkeypatch: pytest.Monke
         )
         assert st == 400 and bad_t["error"] == "INVALID_ISOLATION_MODE"
 
+        assert _http_call(base_url, "POST", "/control-plane/v1/tenants", body={"tenant_id": "t-invalid"}) == (
+            400, {"error": "TENANT_ID_AND_DISPLAY_NAME_REQUIRED"},
+        )
+
         st, new_t = _http_call(
             base_url,
             "POST",
@@ -374,6 +383,16 @@ def test_http_api_server_end_to_end_and_negative_paths(monkeypatch: pytest.Monke
             actor_id="analyst-tanaka",
             actor_role="ANALYST",
         )
+        for invalid in (
+            {"zone_category": "unknown"},
+            {"land_type": None},
+            {"radius_m": True},
+            {"area_m2": 10**400},
+            {"area_m2": 1e308},
+        ):
+            assert _http_call(base_url, "POST", "/v1/valuations", {"Authorization": f"Bearer {jwt_analyst}"}, invalid) == (
+                400, {"error": "INVALID_VALUATION_PARAMETERS"},
+            )
         st, val_res = _http_call(
             base_url,
             "POST",
@@ -546,3 +565,135 @@ def test_http_api_server_end_to_end_and_negative_paths(monkeypatch: pytest.Monke
         httpd.shutdown()
         httpd.server_close()
         DEMO_FIXTURES_REPO.reset()
+
+
+@pytest.fixture
+def postgis_http(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, Mock]]:
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    monkeypatch.delenv("DEMO_MODE", raising=False)
+    monkeypatch.setenv("GIS_API_QUIET", "1")
+    monkeypatch.setenv("GIS_JWT_HS256_SECRET", "local-http-repository-stub-test-secret")
+    for name in ("GIS_JWT_ISSUER", "GIS_JWT_AUDIENCE"):
+        monkeypatch.delenv(name, raising=False)
+    repo = Mock(spec=api_server.PostgisRepository)
+    monkeypatch.setattr(api_server, "get_postgis_repository", lambda: repo)
+    with api_server.create_api_server(port=0) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", repo
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _bearer(role: str) -> dict[str, str]:
+    token = mint_signed_jwt("tenant-mitsui-stamp", "route-tester", role)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_postgis_catalog_http_failures(postgis_http: tuple[str, Mock]) -> None:
+    url, repo = postgis_http
+    path = "/control-plane/v1/tenants"
+    admin = _bearer("PLATFORM_ADMIN")
+    tenant = {"tenant_id": "new-tenant", "display_name": "New Tenant"}
+    assert _http_call(url, "GET", path, _bearer("ANALYST")) == (403, {"error": "ROLE_FORBIDDEN"})
+    assert _http_call(url, "POST", path, admin, {**tenant, "fabric_mirror_enabled": "true"}) == (
+        400, {"error": "INVALID_FABRIC_PREFERENCE"},
+    )
+    repo.list_tenants.assert_not_called()
+    repo.provision_tenant.assert_not_called()
+    repo.list_tenants.side_effect = psycopg.OperationalError("catalog unavailable")
+    assert _http_call(url, "GET", path, admin) == (503, {"error": "DATABASE_UNAVAILABLE"})
+    repo.provision_tenant.side_effect = RuntimeError("admin connection unavailable")
+    assert _http_call(url, "POST", path, admin, tenant) == (503, {"error": "TENANT_REGISTRATION_UNAVAILABLE"})
+
+
+def test_postgis_valuation_and_review_http_failures(postgis_http: tuple[str, Mock]) -> None:
+    url, repo = postgis_http
+    valuation = "/v1/valuations"
+    analyst = _bearer("ANALYST")
+    assert _http_call(url, "POST", valuation, analyst, {"subject_site_id": " "}) == (
+        400, {"error": "SUBJECT_SITE_REQUIRED"},
+    )
+    repo.run_valuation.assert_not_called()
+    for failure, expected in (
+        (LookupError("ANALYSIS_RUN_NOT_ENTITLED"), (404, {"error": "SUBJECT_SITE_NOT_FOUND_OR_NOT_ENTITLED"})),
+        (ValueError("IDEMPOTENCY_PAYLOAD_MISMATCH"), (409, {"error": "IDEMPOTENCY_PAYLOAD_MISMATCH"})),
+        (ValueError("Internal valuation data error"), (503, {"error": "DATABASE_UNAVAILABLE"})),
+    ):
+        repo.run_valuation.side_effect = failure
+        assert _http_call(url, "POST", valuation, analyst, {"subject_site_id": "subj-101"}) == expected
+
+    review = "/v1/runs/run-1/reviews"
+    reviewer = _bearer("LICENSED_APPRAISER")
+    assert _http_call(url, "POST", review, analyst, {}) == (403, {"error": "REVIEW_ROLE_FORBIDDEN"})
+    assert _http_call(url, "POST", review, reviewer, {"decision": "deferred"}) == (
+        400, {"error": "INVALID_REVIEW_DECISION"},
+    )
+    assert _http_call(url, "POST", review, reviewer, {"comment": {"bogus": "audit note"}}) == (
+        400, {"error": "INVALID_REVIEW_COMMENT"},
+    )
+    repo.submit_review.assert_not_called()
+    repo.submit_review.side_effect = LookupError("run-1")
+    assert _http_call(url, "POST", review, reviewer, {}) == (
+        404, {"error": "RUN_NOT_FOUND", "message": "Run run-1 was not found."},
+    )
+    repo.submit_review.side_effect = PermissionError("UNFROZEN_RELEASE_REVIEW_FORBIDDEN")
+    status, body = _http_call(url, "POST", review, reviewer, {})
+    assert (status, body["error"], set(body)) == (409, "UNFROZEN_RELEASE_REVIEW_FORBIDDEN", {"error", "message"})
+
+
+def test_postgis_export_http_failures_do_not_return_a_run(postgis_http: tuple[str, Mock]) -> None:
+    url, repo = postgis_http
+    path = "/v1/runs/run-1/exports"
+    bearer = _bearer("ANALYST")
+    assert _http_call(url, "POST", path, bearer, {"format": "geojson"}) == (
+        400, {"error": "UNSUPPORTED_EXPORT_FORMAT"},
+    )
+    repo.get_analysis_run.assert_not_called()
+    repo.get_analysis_run.return_value = None
+    assert _http_call(url, "POST", path, bearer, {}) == (404, {"error": "RUN_NOT_FOUND"})
+    repo.get_analysis_run.return_value = {"run_id": "run-1", "status": "completed"}
+    denied = (403, {"error": "EXPORT_NOT_ENTITLED_OR_UNAPPROVED"})
+    assert _http_call(url, "POST", path, bearer, {}) == denied
+    repo.run_is_entitled.assert_not_called()
+    approved = {"run_id": "run-1", "status": "approved"}
+    repo.get_analysis_run.return_value = approved
+    repo.run_is_entitled.return_value = False
+    assert _http_call(url, "POST", path, bearer, {}) == denied
+    repo.run_is_entitled.return_value = True
+    assert _http_call(url, "POST", path, bearer, {}) == (200, {"format": "report", "run": approved})
+
+
+def test_postgis_pii_http_failures_do_not_return_cleartext(postgis_http: tuple[str, Mock]) -> None:
+    url, repo = postgis_http
+    officer = _bearer("PRIVACY_OFFICER")
+    decrypt, shred = "/v1/pii/decrypt", "/v1/pii/shred"
+    parcel = {"parcel_pseudo_id": "parcel-p-001"}
+    assert _http_call(url, "POST", decrypt, officer, {"access_reason": "Audit reason"}) == (
+        400, {"error": "PARCEL_ID_REQUIRED"},
+    )
+    status, body = _http_call(url, "POST", decrypt, officer, {**parcel, "access_reason": ["not a string"]})
+    assert (status, body["error"], set(body)) == (403, "PII_DECRYPT_FORBIDDEN", {"error", "message"})
+    repo.decrypt_pii.assert_not_called()
+    assert _http_call(url, "POST", shred, officer, parcel) == (
+        400, {"error": "PARCEL_ID_AND_ERASURE_REASON_REQUIRED"},
+    )
+    repo.shred_pii.assert_not_called()
+    for failure, expected in (
+        (KeyError("parcel-p-001"), (404, {"error": "PARCEL_NOT_FOUND"})),
+        (PiiShreddedError("Parcel PII was erased"), (410, {"error": "PII_CRYPTO_SHREDDED"})),
+        (KeyStoreUnavailable("Sensitive key backend detail"), (503, {"error": "PII_UNAVAILABLE"})),
+        (psycopg.OperationalError("Sensitive database detail"), (503, {"error": "PII_UNAVAILABLE"})),
+    ):
+        repo.decrypt_pii.side_effect = repo.shred_pii.side_effect = failure
+        assert _http_call(url, "POST", shred, officer, {**parcel, "reason": "Audit reason"}) == expected
+        if expected[0] == 410:
+            expected = (410, {**expected[1], "message": "Parcel PII was erased"})
+        assert _http_call(url, "POST", decrypt, officer, {**parcel, "access_reason": "Audit reason"}) == expected
+    repo.decrypt_pii.side_effect = PiiErasurePendingError("Parcel PII is pending erasure")
+    assert _http_call(url, "POST", decrypt, officer, {**parcel, "access_reason": "Audit reason"}) == (
+        409, {"error": "PII_ERASURE_PENDING"},
+    )

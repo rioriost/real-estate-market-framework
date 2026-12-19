@@ -32,6 +32,10 @@ BEGIN
     IF v_sale_count <> 5 THEN
         RAISE EXCEPTION 'TENANT_SCOPE_ERROR: Expected 5 seeded sales for tenant-mitsui-stamp, got %', v_sale_count;
     END IF;
+    IF has_table_privilege('gis_core.sale_record', 'DELETE, TRUNCATE')
+       OR has_any_column_privilege('gis_core.sale_record', 'INSERT, UPDATE') THEN
+        RAISE EXCEPTION 'SALE_RUNTIME_WRITE_PRIVILEGE: gis_app_role must not write comparable sales';
+    END IF;
 END
 $$;
 
@@ -52,6 +56,10 @@ BEGIN
     SELECT COUNT(*) INTO v_zone_count FROM gis_core.zone_polygon WHERE region_code = '13103';
     IF v_zone_count <> 0 THEN
         RAISE EXCEPTION 'ENTITLEMENT_REGION_LEAK: tenant-urban-rls saw % rows in unentitled region 13103', v_zone_count;
+    END IF;
+    IF (SELECT array_agg(zone_id ORDER BY zone_id) FROM gis_core.zone_polygon_subdivided WHERE release_id = 'rel-2026-q4')
+       IS DISTINCT FROM ARRAY['zone-13101-com', 'zone-13101-res'] THEN
+        RAISE EXCEPTION 'ZONE_SUBDIVISION_SCOPE_ERROR: expected only the two seeded parts in region 13101';
     END IF;
 
     -- Verify gis_app_role cannot self-escalate dataset_entitlement (GIS-06)
@@ -91,13 +99,38 @@ $$;
 
 -- 5. Verify Run Immutability, Review Creator Integrity & Separation of Duties (GIS-02, GIS-16)
 DO $$
+DECLARE
+    v_constraint TEXT;
 BEGIN
+    IF has_any_column_privilege('gis_core.analysis_run', 'UPDATE')
+       OR has_table_privilege('gis_core.analysis_run', 'DELETE, TRUNCATE') THEN
+        RAISE EXCEPTION 'ANALYSIS_RUN_RUNTIME_WRITE_PRIVILEGE';
+    END IF;
+    IF EXISTS (
+        SELECT FROM unnest(ARRAY['gis_core.comparable_evidence', 'gis_core.mesh_contribution']) AS r(relation)
+        WHERE has_any_column_privilege(r.relation, 'INSERT, UPDATE') OR has_table_privilege(r.relation, 'DELETE, TRUNCATE')
+    ) THEN
+        RAISE EXCEPTION 'RUN_EVIDENCE_RUNTIME_WRITE_PRIVILEGE';
+    END IF;
     INSERT INTO gis_core.analysis_run (
         tenant_id, run_id, run_kind, idempotency_key, input_hash, as_of, known_at, release_id, rule_version, status, created_by, result_json
-    ) VALUES (
-        'tenant-mitsui-stamp', 'run-test-sod-1', 'valuation', 'idem-sod-1', 'hash-sod-1',
-        DATE '2026-10-01', DATE '2026-10-01', 'rel-2026-q4', 'val-rule-2026.1', 'completed', 'analyst-tanaka', '{"total_man_yen": 2992.5}'::jsonb
-    );
+    ) SELECT
+        'tenant-mitsui-stamp', id, 'valuation', 'idem-' || id, 'hash-' || id,
+        DATE '2026-10-01', DATE '2026-10-01', 'rel-2026-q4', 'val-rule-2026.1', 'completed', 'analyst-tanaka',
+        '{"total_man_yen": 2992.5, "region_code": "13101"}'::jsonb
+    FROM (VALUES ('run-test-sod-1'), ('run-test-sod-2')) AS runs(id);
+
+    BEGIN
+        INSERT INTO gis_core.analysis_run (
+            tenant_id, run_id, run_kind, idempotency_key, input_hash, as_of, known_at, release_id, rule_version, status, created_by, result_json
+        ) SELECT tenant_id, 'run-without-review', run_kind, 'idem-without-review', input_hash,
+                 as_of, known_at, release_id, rule_version, 'approved', created_by, result_json
+          FROM gis_core.analysis_run WHERE tenant_id = 'tenant-mitsui-stamp' AND run_id = 'run-test-sod-1';
+        RAISE EXCEPTION 'ANALYSIS_RUN_FINALIZED_WITHOUT_REVIEW';
+    EXCEPTION WHEN foreign_key_violation THEN
+        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+        IF v_constraint <> 'analysis_run_requires_review' THEN RAISE; END IF;
+    END;
 
     -- Attempt to spoof created_by in run_review must fail
     SET LOCAL app.current_actor_id = 'analyst-tanaka';
@@ -119,16 +152,41 @@ BEGIN
     INSERT INTO gis_core.run_review (
         tenant_id, review_id, run_id, created_by, reviewer_id, decision, comment, ledger_receipt_id
     ) VALUES (
-        'tenant-mitsui-stamp', 'rev-valid-1', 'run-test-sod-1', 'analyst-tanaka', 'appraiser-sato', 'approved', 'Approved after verification', 'acl-tx-valid01'
+        'tenant-mitsui-stamp', 'rev-valid-1', 'run-test-sod-1', 'analyst-tanaka', 'appraiser-sato', 'approved', 'Approved after verification', NULL
     );
 
-    -- Attempt to modify or delete approved run must fail
+    -- An ignored insert with a duplicate review ID must not finalize a different run.
+    INSERT INTO gis_core.run_review (
+        tenant_id, review_id, run_id, created_by, reviewer_id, decision, comment
+    ) VALUES (
+        'tenant-mitsui-stamp', 'rev-valid-1', 'run-test-sod-2', 'analyst-tanaka', 'appraiser-sato', 'approved', 'Duplicate review ID'
+    ) ON CONFLICT (tenant_id, review_id) DO NOTHING;
+    IF FOUND OR NOT EXISTS (
+        SELECT FROM gis_core.analysis_run
+        WHERE tenant_id = 'tenant-mitsui-stamp' AND run_id = 'run-test-sod-2' AND status = 'completed'
+    ) THEN
+        RAISE EXCEPTION 'ANALYSIS_RUN_FINALIZED_BY_SKIPPED_REVIEW';
+    END IF;
+
+    INSERT INTO gis_core.run_review (
+        tenant_id, review_id, run_id, created_by, reviewer_id, decision, comment
+    ) VALUES (
+        'tenant-mitsui-stamp', 'rev-valid-2', 'run-test-sod-2', 'analyst-tanaka', 'appraiser-sato', 'rejected', 'Rejected after verification'
+    );
+    IF (
+        SELECT count(*) FROM gis_core.analysis_run r JOIN gis_core.run_review v USING (tenant_id, run_id)
+        WHERE r.tenant_id = 'tenant-mitsui-stamp' AND r.run_id IN ('run-test-sod-1', 'run-test-sod-2') AND r.status = v.decision
+    ) <> 2 THEN
+        RAISE EXCEPTION 'ANALYSIS_RUN_REVIEW_DECISION_NOT_APPLIED';
+    END IF;
+
+    -- Finalized results cannot be edited by the API login.
     BEGIN
         UPDATE gis_core.analysis_run SET result_json = '{"total_man_yen": 9999}'::jsonb WHERE tenant_id = 'tenant-mitsui-stamp' AND run_id = 'run-test-sod-1';
         RAISE EXCEPTION 'IMMUTABLE_RUN_MUTATED: Approved run was updated!';
     EXCEPTION
-        WHEN raise_exception THEN
-            IF SQLERRM NOT LIKE 'IMMUTABLE_RUN_VIOLATION:%' THEN RAISE; END IF;
+        WHEN insufficient_privilege THEN
+            NULL;
     END;
 END
 $$;
