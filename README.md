@@ -86,6 +86,8 @@ Bicep はパスワードなしの DSN、専用 ID のクライアント ID、JWT
 
 [`infra/acceptance-private.bicep`](infra/acceptance-private.bicep) は、隔離された東日本の検証環境で、既存の非公開 PostgreSQL 17 に Private Link 経由で接続するための合成データ専用構成です。通常の `azd provision` には含まれません。増分デプロイの What-If を確認し、PostgreSQL が `Ready` かつパブリックアクセスが無効な状態で、まず `deployApps=false` にして VNet 接続環境と手動ジョブを作成します。PostgreSQL が停止しているとプライベートエンドポイントは作成できません。拡張の許可リストとジョブ専用の Entra 管理者を設定し、移行・シード・RLS・専用 API ロールの検証後に、再度 What-If を確認して `deployApps=true` にします。API は ACA 環境内部に限定し、BFF のみ HTTPS で公開します。イメージはダイジェストで指定し、JWT の秘密鍵は Azure に渡しません。このジョブやテンプレートは本番データに使わないでください。
 
+既存環境へ再適用するときは、`snet-aca` の `Microsoft.App/environments` 委任を確認し、`reuseAcaSubnet=true` を指定します。テンプレートはサブネットを参照するだけで、既存の NSG 関連付けを変更しません。
+
 承認済みの対象にデプロイした後、BFF の HTTPS オリジンと、テスト用テナントですでに保存済みの合成評価ラン ID を指定して、読み取り専用の受入チェックを実行できます。対象オリジンを確認し、発行元から取得した、そのランの参照権限だけを持つ短命の JWT を入力してください。トークンは非表示のプロンプト（非対話時は標準入力）で受け取り、結果 JSON には含めません。
 
 ```bash

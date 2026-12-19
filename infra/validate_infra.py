@@ -20,6 +20,7 @@ and structural validation:
   8. Verifies that stamp provision preserves each deployed app's image and uses the placeholder only for a new app.
   9. Verifies that Fabric mirroring is reported only as opt-in external intent, not as enabled.
  10. Verifies that ARM does not claim SQL RLS enforcement and only reports an FQDN for a deployed module server.
+ 11. Verifies that private acceptance can reuse its delegated subnet without redeploying it.
 """
 
 from __future__ import annotations
@@ -643,6 +644,25 @@ def validate_module_arm_ast(arm_template: dict[str, Any], module_name: str) -> N
     _validate_module_database_outputs(arm_template, module_name)
 
 
+def validate_acceptance_subnet_arm_ast(arm_template: dict[str, Any]) -> None:
+    subnet_type = "Microsoft.Network/virtualNetworks/subnets"
+    subnet_id = f"resourceId('{subnet_type}', parameters('vnetName'), 'snet-aca')"
+    reuse = "parameters('reuseAcaSubnet')"
+    resources = _iter_arm_resources(arm_template)
+    subnets = [resource for resource in resources if resource.get("type") == subnet_type]
+    environments = [resource for resource in resources if resource.get("type") == "Microsoft.App/managedEnvironments"]
+    _require_arm(
+        len(subnets) == 1 and subnets[0].get("condition") == f"[not({reuse})]",
+        "private acceptance must not deploy a subnet when reuseAcaSubnet is true",
+    )
+    _require_arm(
+        len(environments) == 1
+        and environments[0]["properties"]["vnetConfiguration"]["infrastructureSubnetId"] == f"[{subnet_id}]"
+        and f"[{subnet_id}]" in environments[0].get("dependsOn", []),
+        "private acceptance must reference snet-aca in both modes and wait for it when creating it",
+    )
+
+
 def _strip_sql_comments(sql_text: str) -> str:
     no_block = re.sub(r"/\*.*?\*/", "", sql_text, flags=re.DOTALL)
     return re.sub(r"--[^\n]*", "", no_block)
@@ -672,6 +692,7 @@ def validate_all(infra_dir: Path = INFRA_DIR) -> dict[str, Any]:
     main_arm = compile_bicep_to_arm(infra_dir / "main.bicep")
     stamp_arm = compile_bicep_to_arm(infra_dir / "modules" / "deployment-stamp.bicep")
     rls_arm = compile_bicep_to_arm(infra_dir / "modules" / "shared-rls-cluster.bicep")
+    acceptance_arm = compile_bicep_to_arm(infra_dir / "acceptance-private.bicep")
     params_doc = json.loads((infra_dir / "main.parameters.json").read_text(encoding="utf-8"))
     fabric_sql = (infra_dir / "fabric" / "onelake-mirroring-rls.sql").read_text(encoding="utf-8")
     ai_sql = (infra_dir / "ai" / "005_ai_diskann.sql").read_text(encoding="utf-8")
@@ -679,12 +700,13 @@ def validate_all(infra_dir: Path = INFRA_DIR) -> dict[str, Any]:
     validate_main_arm_ast(main_arm, params_doc)
     validate_module_arm_ast(stamp_arm, "deployment-stamp.bicep")
     validate_module_arm_ast(rls_arm, "shared-rls-cluster.bicep")
+    validate_acceptance_subnet_arm_ast(acceptance_arm)
     validate_sql_governance(fabric_sql, ai_sql)
 
     return {
         "main_template_hash": main_arm.get("metadata", {}).get("_generator", {}).get("templateHash"),
         "bicep_version": main_arm.get("metadata", {}).get("_generator", {}).get("version"),
-        "modules_verified": ["main.bicep", "deployment-stamp.bicep", "shared-rls-cluster.bicep"],
+        "modules_verified": ["main.bicep", "deployment-stamp.bicep", "shared-rls-cluster.bicep", "acceptance-private.bicep"],
     }
 
 
@@ -692,7 +714,8 @@ def main() -> None:
     summary = validate_all(INFRA_DIR)
     print(
         f"INFRA AST VALIDATION PASSED (bicep {summary['bicep_version']}, hash {summary['main_template_hash']}): "
-        "Deployment stamps, stamp API runtime isolation, database output contracts, Fabric intent and SQL governance verified."
+        "Deployment stamps, stamp API runtime isolation, acceptance subnet reuse, database output contracts, "
+        "Fabric intent and SQL governance verified."
     )
 
 

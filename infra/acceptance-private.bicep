@@ -58,6 +58,9 @@ param jwtAudience string
 @description('Set true only after the manually started migration job succeeds. False skips app deployment but does not remove any apps already deployed.')
 param deployApps bool = false
 
+@description('Set true when snet-aca already exists with the Microsoft.App/environments delegation. The deployment will not write to the subnet.')
+param reuseAcaSubnet bool = false
+
 var location = 'japaneast'
 var dbSubnetCidr = '10.40.2.0/24'
 var dbName = 'real_estate_gis'
@@ -68,7 +71,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2023-09-01' existing = {
   name: vnetName
 }
 
-resource acaSubnet 'Microsoft.Network/virtualNetworks/subnets@2023-09-01' = {
+resource acaSubnet 'Microsoft.Network/virtualNetworks/subnets@2023-09-01' = if (!reuseAcaSubnet) {
   parent: vnet
   name: 'snet-aca'
   properties: {
@@ -168,7 +171,7 @@ resource acaEnvironment 'Microsoft.App/managedEnvironments@2025-01-01' = {
   location: location
   properties: {
     vnetConfiguration: {
-      infrastructureSubnetId: acaSubnet.id
+      infrastructureSubnetId: acaSubnet!.id
       internal: false
     }
     workloadProfiles: [
