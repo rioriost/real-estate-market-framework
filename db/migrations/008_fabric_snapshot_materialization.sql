@@ -95,9 +95,9 @@ FROM PUBLIC, gis_app_role, gis_platform_admin_role, gis_fabric_publisher_role;
 CREATE FUNCTION gis_core.materialize_fabric_sales_snapshot(p_release_id TEXT, p_region_code TEXT)
 RETURNS BIGINT LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, gis_core, pg_temp
-SET "app.current_tenant_id" = ''
 AS $$
 DECLARE
+    v_caller_tenant_id TEXT := current_setting('app.current_tenant_id', TRUE);
     v_tenant_id TEXT;
     v_cells BIGINT;
     v_review_reference TEXT;
@@ -105,67 +105,73 @@ DECLARE
     v_candidate_sha256 TEXT;
     v_candidate JSONB;
 BEGIN
-    SELECT t.tenant_id INTO v_tenant_id
-      FROM gis_core.fabric_snapshot_scope s JOIN gis_core.tenant_catalog t USING (tenant_id)
-     WHERE t.isolation_mode = 'DEPLOYMENT_STAMP' AND t.fabric_mirror_enabled
-     FOR SHARE OF s, t;
-    IF NOT FOUND THEN
-        RAISE insufficient_privilege USING MESSAGE = 'FABRIC_STAMP_NOT_ENROLLED';
-    END IF;
-    PERFORM set_config('app.current_tenant_id', v_tenant_id, TRUE);
-    PERFORM 1
-      FROM gis_core.dataset_entitlement e JOIN gis_core.dataset_release r USING (release_id)
-     WHERE e.tenant_id = v_tenant_id AND e.release_id = p_release_id
-       AND r.dataset_kind IN ('tenant_sales', 'mlit_sales')
-       AND r.valid_from <= CURRENT_DATE AND r.published_at <= CURRENT_DATE
-       AND gis_core.verify_entitlement_scope(p_release_id, p_region_code, 'export');
-    IF NOT FOUND THEN
-        RAISE insufficient_privilege USING MESSAGE = 'FABRIC_RELEASE_NOT_EXPORT_ENTITLED';
-    END IF;
+    -- Keep the custom GUC out of the function SET clause so no parameter grant is required.
+    PERFORM set_config('app.current_tenant_id', '', TRUE);
+    <<publish>>
+    BEGIN
+        SELECT t.tenant_id INTO v_tenant_id
+          FROM gis_core.fabric_snapshot_scope s JOIN gis_core.tenant_catalog t USING (tenant_id)
+         WHERE t.isolation_mode = 'DEPLOYMENT_STAMP' AND t.fabric_mirror_enabled
+         FOR SHARE OF s, t;
+        IF NOT FOUND THEN
+            RAISE insufficient_privilege USING MESSAGE = 'FABRIC_STAMP_NOT_ENROLLED';
+        END IF;
+        PERFORM set_config('app.current_tenant_id', v_tenant_id, TRUE);
+        PERFORM 1
+          FROM gis_core.dataset_entitlement e JOIN gis_core.dataset_release r USING (release_id)
+         WHERE e.tenant_id = v_tenant_id AND e.release_id = p_release_id
+           AND r.dataset_kind IN ('tenant_sales', 'mlit_sales')
+           AND r.valid_from <= CURRENT_DATE AND r.published_at <= CURRENT_DATE
+           AND gis_core.verify_entitlement_scope(p_release_id, p_region_code, 'export');
+        IF NOT FOUND THEN
+            RAISE insufficient_privilege USING MESSAGE = 'FABRIC_RELEASE_NOT_EXPORT_ENTITLED';
+        END IF;
 
-    SELECT cell_count INTO v_cells FROM gis_core.fabric_snapshot_run
-     WHERE release_id = p_release_id AND region_code = p_region_code;
-    IF FOUND THEN
-        RETURN v_cells;
-    END IF;
-
-    SELECT a.review_reference, a.content_sha256 INTO v_review_reference, v_approved_sha256
-      FROM gis_core.fabric_snapshot_approval a
-     WHERE a.tenant_id = v_tenant_id AND a.release_id = p_release_id AND a.region_code = p_region_code
-     FOR SHARE;
-    IF NOT FOUND THEN
-        RAISE insufficient_privilege USING MESSAGE = 'FABRIC_SNAPSHOT_NOT_APPROVED';
-    END IF;
-
-    -- Seal each release/region once, even if no cells qualify. Replays cannot disclose deltas.
-    INSERT INTO gis_core.fabric_snapshot_run (release_id, region_code, tenant_id, content_sha256, review_reference)
-    VALUES (p_release_id, p_region_code, v_tenant_id, v_approved_sha256, v_review_reference)
-    ON CONFLICT (release_id, region_code) DO NOTHING;
-    IF NOT FOUND THEN
-        SELECT cell_count INTO STRICT v_cells FROM gis_core.fabric_snapshot_run
+        SELECT cell_count INTO v_cells FROM gis_core.fabric_snapshot_run
          WHERE release_id = p_release_id AND region_code = p_region_code;
-        RETURN v_cells;
-    END IF;
+        IF FOUND THEN
+            EXIT publish;
+        END IF;
 
-    -- Check export and collect the exact cells in one statement snapshot.
-    SELECT c.cells, c.content_sha256 INTO v_candidate, v_candidate_sha256
-      FROM gis_core.preview_fabric_sales_snapshot(p_release_id, p_region_code) c;
-    IF NOT FOUND THEN
-        RAISE insufficient_privilege USING MESSAGE = 'FABRIC_RELEASE_NOT_EXPORT_ENTITLED';
-    END IF;
-    IF v_candidate_sha256 IS DISTINCT FROM v_approved_sha256 THEN
-        RAISE insufficient_privilege USING MESSAGE = 'FABRIC_SNAPSHOT_REVIEW_STALE';
-    END IF;
-    INSERT INTO gis_core.fabric_sales_snapshot (
-        release_id, region_code, snapped_cell_wkt, zone_category, land_type, sample_count, avg_unit_man_yen
-    )
-    SELECT p_release_id, p_region_code, s.snapped_cell_wkt, s.zone_category, s.land_type, s.sample_count, s.avg_unit_man_yen
-      FROM jsonb_to_recordset(v_candidate) AS s (
-          snapped_cell_wkt TEXT, zone_category TEXT, land_type TEXT, sample_count INTEGER, avg_unit_man_yen NUMERIC
-      );
-    GET DIAGNOSTICS v_cells = ROW_COUNT;
-    UPDATE gis_core.fabric_snapshot_run SET cell_count = v_cells
-     WHERE release_id = p_release_id AND region_code = p_region_code;
+        SELECT a.review_reference, a.content_sha256 INTO v_review_reference, v_approved_sha256
+          FROM gis_core.fabric_snapshot_approval a
+         WHERE a.tenant_id = v_tenant_id AND a.release_id = p_release_id AND a.region_code = p_region_code
+         FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE insufficient_privilege USING MESSAGE = 'FABRIC_SNAPSHOT_NOT_APPROVED';
+        END IF;
+
+        -- Seal each release/region once, even if no cells qualify. Replays cannot disclose deltas.
+        INSERT INTO gis_core.fabric_snapshot_run (release_id, region_code, tenant_id, content_sha256, review_reference)
+        VALUES (p_release_id, p_region_code, v_tenant_id, v_approved_sha256, v_review_reference)
+        ON CONFLICT (release_id, region_code) DO NOTHING;
+        IF NOT FOUND THEN
+            SELECT cell_count INTO STRICT v_cells FROM gis_core.fabric_snapshot_run
+             WHERE release_id = p_release_id AND region_code = p_region_code;
+            EXIT publish;
+        END IF;
+
+        -- Check export and collect the exact cells in one statement snapshot.
+        SELECT c.cells, c.content_sha256 INTO v_candidate, v_candidate_sha256
+          FROM gis_core.preview_fabric_sales_snapshot(p_release_id, p_region_code) c;
+        IF NOT FOUND THEN
+            RAISE insufficient_privilege USING MESSAGE = 'FABRIC_RELEASE_NOT_EXPORT_ENTITLED';
+        END IF;
+        IF v_candidate_sha256 IS DISTINCT FROM v_approved_sha256 THEN
+            RAISE insufficient_privilege USING MESSAGE = 'FABRIC_SNAPSHOT_REVIEW_STALE';
+        END IF;
+        INSERT INTO gis_core.fabric_sales_snapshot (
+            release_id, region_code, snapped_cell_wkt, zone_category, land_type, sample_count, avg_unit_man_yen
+        )
+        SELECT p_release_id, p_region_code, s.snapped_cell_wkt, s.zone_category, s.land_type, s.sample_count, s.avg_unit_man_yen
+          FROM jsonb_to_recordset(v_candidate) AS s (
+              snapped_cell_wkt TEXT, zone_category TEXT, land_type TEXT, sample_count INTEGER, avg_unit_man_yen NUMERIC
+          );
+        GET DIAGNOSTICS v_cells = ROW_COUNT;
+        UPDATE gis_core.fabric_snapshot_run SET cell_count = v_cells
+         WHERE release_id = p_release_id AND region_code = p_region_code;
+    END publish;
+    PERFORM set_config('app.current_tenant_id', COALESCE(v_caller_tenant_id, ''), TRUE);
     RETURN v_cells;
 END;
 $$;

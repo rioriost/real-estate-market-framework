@@ -1,4 +1,8 @@
-"""Drain committed audit events to Azure Confidential Ledger, without sending audit records."""
+"""Drain committed audit events to Azure Confidential Ledger, without sending audit records.
+
+GIS_LEDGER_POSTGRES_MANAGED_IDENTITY_CLIENT_ID opts in to managed identity for
+Postgres, independently of GIS_LEDGER_MANAGED_IDENTITY_CLIENT_ID for Ledger.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +23,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
 from psycopg.types.json import Jsonb
+
+from api.security.postgres_auth import connect_postgres, validate_managed_identity_dsn
 
 LOGGER = logging.getLogger(__name__)
 COLLECTION = "gis-audit-v1"
@@ -167,13 +173,29 @@ def _reschedule(conn: psycopg.Connection[tuple[Any, ...]], outbox_id: UUID, dela
     )
 
 
-def drain_due(dsn: str, client: ConfidentialLedgerClient, endpoint: str, service_certificate: str) -> int:
+def drain_due(
+    dsn: str,
+    client: ConfidentialLedgerClient,
+    endpoint: str,
+    service_certificate: str,
+    *,
+    managed_identity_client_id: str | None = None,
+) -> int:
     certificates = x509.load_pem_x509_certificates(service_certificate.encode("ascii"))
     if len(certificates) != 1 or not isinstance(certificates[0].public_key(), EllipticCurvePublicKey):
         raise ValueError("GIS_LEDGER_SERVICE_CERTIFICATE must contain the pinned Ledger service certificate")
     certificate_sha256 = certificates[0].fingerprint(hashes.SHA256()).hex()
     failures = 0
-    with psycopg.connect(dsn, connect_timeout=5, autocommit=True) as conn:
+    if managed_identity_client_id is None:
+        connection = psycopg.connect(dsn, connect_timeout=5, autocommit=True)
+    else:
+        try:
+            connection = connect_postgres(
+                dsn, managed_identity_client_id=managed_identity_client_id, connect_timeout=5, autocommit=True,
+            )
+        except (AzureError, psycopg.Error):
+            raise RuntimeError("Ledger worker could not connect to Postgres using managed identity") from None
+    with connection as conn:
         role = conn.execute(
             """
             SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)
@@ -204,6 +226,10 @@ def main() -> int:
     endpoint = os.environ["GIS_LEDGER_ENDPOINT"].rstrip("/")
     if not re.fullmatch(r"https://[a-z0-9][a-z0-9-]*\.confidential-ledger\.azure\.com", endpoint):
         raise ValueError("GIS_LEDGER_ENDPOINT must be an Azure Confidential Ledger HTTPS endpoint")
+    dsn = os.environ["GIS_LEDGER_DATABASE_URL"]
+    postgres_identity = os.environ.get("GIS_LEDGER_POSTGRES_MANAGED_IDENTITY_CLIENT_ID")
+    if postgres_identity is not None:
+        validate_managed_identity_dsn(dsn, postgres_identity)
     pem = Path(os.environ["GIS_LEDGER_SERVICE_CERTIFICATE"]).read_text(encoding="ascii")
 
     # Give TLS and receipt verification the same pin; the SDK fetches a certificate if its input path is missing.
@@ -216,7 +242,7 @@ def main() -> int:
                 retry_total=0, connection_timeout=5, read_timeout=10,
             )
             with client:
-                return drain_due(os.environ["GIS_LEDGER_DATABASE_URL"], client, endpoint, pem)
+                return drain_due(dsn, client, endpoint, pem, managed_identity_client_id=postgres_identity)
 
 
 if __name__ == "__main__":

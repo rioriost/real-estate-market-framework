@@ -4,9 +4,13 @@ import { once } from "node:events";
 import { createBffServer } from "../../web/bff/server.mjs";
 
 const upstream = new URL(process.env.GIS_API_UPSTREAM_URL);
-const token = process.env.GIS_TEST_BFF_TOKEN;
+const {
+  GIS_TEST_BFF_TOKEN: token,
+  GIS_TEST_BFF_WRONG_AUDIENCE_TOKEN: wrongAudienceToken,
+  GIS_TEST_BFF_HS256_TOKEN: devToken,
+} = process.env;
 assert.equal(upstream.origin, `http://127.0.0.1:${upstream.port}`);
-assert.ok(token, "A disposable PostGIS fixture token is required");
+assert.ok(token && wrongAudienceToken && devToken, "Disposable PostGIS fixture tokens are required");
 
 const server = createBffServer();
 server.listen(0, "127.0.0.1");
@@ -16,7 +20,9 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 try {
   const ready = await fetch(`${origin}/readyz`);
   assert.equal(ready.status, 200);
-  assert.equal((await ready.json()).backend, "postgis");
+  const readiness = await ready.json();
+  assert.equal(readiness.backend, "postgis");
+  assert.equal(readiness.ready, true);
 
   const path = "/v1/valuations";
   const body = { subject_site_id: "subj-101", known_at: "2026-10-20", area_m2: 150 };
@@ -25,9 +31,15 @@ try {
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(payload),
   });
-  const denied = await post(body);
-  assert.equal(denied.status, 401);
-  await denied.json();
+  for (const [headers, error] of [
+    [{ "X-Tenant-Id": "tenant-mitsui-stamp", "X-Actor-Id": "bff-fixture" }, "MISSING_BEARER_TOKEN"],
+    [{ Authorization: `Bearer ${wrongAudienceToken}` }, "INVALID_JWT_CLAIMS"],
+    [{ Authorization: `Bearer ${devToken}` }, "UNSUPPORTED_JWT_ALG"],
+  ]) {
+    const denied = await post(body, headers);
+    assert.equal(denied.status, 401);
+    assert.equal((await denied.json()).error, error);
+  }
 
   const auth = { Authorization: `Bearer ${token}` };
   const headers = { ...auth, "Idempotency-Key": randomUUID() };

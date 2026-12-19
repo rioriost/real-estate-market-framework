@@ -5,7 +5,6 @@ Security, Principal Authentication, Server-Side SoD, and Real AES-256-GCM PII Cr
 
 from __future__ import annotations
 
-import base64
 import json
 import threading
 import time
@@ -17,8 +16,8 @@ from unittest.mock import Mock
 
 import psycopg
 import pytest
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 import api.server as api_server
 from api.demo.fixtures_repo import (
@@ -36,6 +35,7 @@ from api.security.principal import (
     validate_production_auth,
     verify_signed_jwt,
 )
+from tests.jwt_fixtures import sign_rs256_test_jwt
 
 
 def _http_call(
@@ -121,15 +121,10 @@ def test_production_requires_pinned_rs256_and_claim_scope(monkeypatch: pytest.Mo
     monkeypatch.setenv("GIS_JWT_RS256_PUBLIC_KEY", pem.decode("ascii"))
     validate_production_auth()
 
-    def encode(data: bytes) -> bytes:
-        return base64.urlsafe_b64encode(data).rstrip(b"=")
-
     def sign(**claims: Any) -> str:
         payload = {"iss": "https://issuer.example", "aud": ["gis-api"], "tid": "t1", "sub": "actor-1",
                    "roles": ["ANALYST"], "exp": int(time.time()) + 600, **claims}
-        message = b".".join((encode(b'{"alg":"RS256"}'), encode(json.dumps(payload).encode())))
-        signature = encode(key.sign(message, padding.PKCS1v15(), hashes.SHA256()))
-        return b".".join((message, signature)).decode("ascii")
+        return sign_rs256_test_jwt(key, payload)
 
     assert authenticate_principal(headers={"Authorization": f"Bearer {sign()}"}).actor_id == "actor-1"
     for substitutions in ({"iss": "wrong"}, {"aud": "wrong"}, {"nbf": int(time.time()) + 60}):

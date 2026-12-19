@@ -6,6 +6,8 @@ Property-Based Domain Invariant Tests, Differential Harness Contract Tests, and 
 from __future__ import annotations
 
 import importlib.util
+import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -186,3 +188,205 @@ def test_infra_ast_validator_positive_and_negative_cases() -> None:
     valid_ai = "SELECT * FROM s WHERE s.tx_end_date <= p_as_of AND s.published_at <= p_known_at AND ST_DWithin(a, b, 100);"
     with pytest.raises(ValueError, match="SQL_AST_INVALID"):
         validate_infra.validate_sql_governance(commented_out_fabric, valid_ai)
+
+
+@pytest.fixture(scope="module")
+def compiled_infra_main() -> tuple[dict[str, Any], dict[str, Any]]:
+    infra_dir = REPO_ROOT / "infra"
+    main_arm = validate_infra.compile_bicep_to_arm(infra_dir / "main.bicep")
+    params_doc = json.loads((infra_dir / "main.parameters.json").read_text(encoding="utf-8"))
+    return main_arm, params_doc
+
+
+@pytest.mark.parametrize(
+    ("mode", "role_symbol", "role_definition", "key_scoped"),
+    [
+        pytest.param(
+            "DEPLOYMENT_STAMP", "kvSecretsRole", "4633458b-17de-408a-b874-0445c86b69e6", False,
+            id="historical-stamp-secrets-user",
+        ),
+        pytest.param(
+            "DEPLOYMENT_STAMP", "kvCryptoRole", "e147488a-f6f5-4113-8e2d-b22465e65bf6", False,
+            id="historical-stamp-crypto-user",
+        ),
+        pytest.param(
+            "SHARED_RLS", "keyCryptoRole", "e147488a-f6f5-4113-8e2d-b22465e65bf6", True,
+            id="shared-vault-child-key",
+        ),
+    ],
+)
+def test_infra_rejects_key_vault_role_assignments(
+    compiled_infra_main: tuple[dict[str, Any], dict[str, Any]],
+    mode: str,
+    role_symbol: str,
+    role_definition: str,
+    key_scoped: bool,
+) -> None:
+    main_arm, params_doc = deepcopy(compiled_infra_main)
+    resources = next(
+        resource["properties"]["template"]["resources"]
+        for resource in main_arm["resources"]
+        if resource.get("condition") == f"[equals(parameters('tenantIsolationMode'), '{mode}')]"
+    )
+    module_resources = resources.values() if isinstance(resources, dict) else resources
+    vault = next(resource for resource in module_resources if resource["type"] == "Microsoft.KeyVault/vaults")
+    identity = next(resource for resource in module_resources if resource["type"] == "Microsoft.ManagedIdentity/userAssignedIdentities")
+    vault_type = vault["type"] + ("/keys" if key_scoped else "")
+    vault_names = vault["name"][1:-1] + (", 'audit-anchor'" if key_scoped else "")
+    scope = f"resourceId('{vault_type}', {vault_names})"
+    identity_id = f"resourceId('{identity['type']}', {identity['name'][1:-1]})"
+    role_definition_id = f"subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '{role_definition}')"
+    assignment = {
+        "type": "Microsoft.Authorization/roleAssignments",
+        "apiVersion": "2022-04-01",
+        "name": f"[guid({scope}, {identity_id}, {role_definition_id})]",
+        "scope": f"[{scope}]",
+        "properties": {
+            "principalId": f"[reference({identity_id}, '{identity['apiVersion']}').principalId]",
+            "principalType": "ServicePrincipal",
+            "roleDefinitionId": f"[{role_definition_id}]",
+        },
+    }
+    if isinstance(resources, dict):
+        resources[role_symbol] = assignment
+    else:
+        resources.append(assignment)
+
+    with pytest.raises(ValueError, match="must not assign roles at a Key Vault or child scope"):
+        validate_infra.validate_main_arm_ast(main_arm, params_doc)
+
+
+def test_infra_rejects_fabric_request_as_enabled(
+    compiled_infra_main: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    main_arm, params_doc = deepcopy(compiled_infra_main)
+    outputs = main_arm["outputs"]
+    outputs["fabricMirroringEnabled"]["value"] = outputs["fabricMirroringRequested"]["value"]
+
+    with pytest.raises(ValueError, match="fabricMirroringEnabled must be literal false"):
+        validate_infra.validate_main_arm_ast(main_arm, params_doc)
+
+
+@pytest.mark.parametrize(
+    ("output_name", "value", "error"),
+    [
+        pytest.param(
+            "rlsPolicyEnforcement",
+            "FORCE_ROW_LEVEL_SECURITY_ACTIVE",
+            "rlsPolicyEnforcement must be literal NOT_VERIFIED_BY_ARM",
+            id="arm-claims-rls-enforcement",
+        ),
+        pytest.param(
+            "sharedHorizonDbFqdn",
+            "[format('hdb-shared-rls-{0}.postgres.database.azure.com', parameters('resourceToken'))]",
+            "sharedHorizonDbFqdn must be empty unless the module deploys its server",
+            id="arm-reports-unprovisioned-fqdn",
+        ),
+    ],
+)
+def test_infra_rejects_unverified_database_outputs(
+    compiled_infra_main: tuple[dict[str, Any], dict[str, Any]],
+    output_name: str,
+    value: str,
+    error: str,
+) -> None:
+    main_arm, params_doc = deepcopy(compiled_infra_main)
+    shared_arm = next(
+        resource["properties"]["template"]
+        for resource in main_arm["resources"]
+        if resource.get("condition") == "[equals(parameters('tenantIsolationMode'), 'SHARED_RLS')]"
+    )
+    shared_arm["outputs"][output_name]["value"] = value
+
+    with pytest.raises(ValueError, match=error):
+        validate_infra.validate_main_arm_ast(main_arm, params_doc)
+
+
+def test_infra_stamp_runtime_rejects_azd_and_identity_wiring_regressions(
+    compiled_infra_main: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    main_arm, params_doc = deepcopy(compiled_infra_main)
+    params_doc["parameters"]["stampJwtAudience"]["value"] = "${GIS_JWT_ISSUER=}"
+    with pytest.raises(ValueError, match="PARAMETERS_FILE_INVALID: stampJwtAudience"):
+        validate_infra.validate_main_arm_ast(main_arm, params_doc)
+
+    stamp_arm = next(
+        resource["properties"]["template"]
+        for resource in main_arm["resources"]
+        if resource.get("type") == "Microsoft.Resources/deployments"
+        and "apiRuntimeConfig" in resource["properties"]["parameters"]
+    )
+    api = stamp_arm["resources"]["gisApiApp"]["properties"]["template"]["containers"][0]
+    original_env = api["env"]
+    api["env"] = original_env.replace("reference('apiPostgresIdentity').clientId", "reference('managedIdentity').clientId")
+    with pytest.raises(ValueError, match="real UAMI client ID"):
+        validate_infra.validate_stamp_api_arm_ast(stamp_arm)
+    api["env"] = original_env
+
+    web = stamp_arm["resources"]["gisWebApp"]["properties"]["template"]["containers"][0]
+    web["env"].append({"name": "DATABASE_URL", "value": "[variables('postgresDsn')]"})
+    with pytest.raises(ValueError, match="leaked to gisWebApp"):
+        validate_infra.validate_stamp_api_arm_ast(stamp_arm)
+
+
+@pytest.mark.parametrize(
+    ("path", "replacement", "error"),
+    [
+        pytest.param(
+            ("azd", "parameters", "stampApiExists", "value"),
+            "${SERVICE_GIS_API_RESOURCE_EXISTS=true}",
+            "PARAMETERS_FILE_INVALID: stampApiExists",
+            id="azd-defaults-to-existing",
+        ),
+        pytest.param(
+            ("stamp", "parameters", "apiExists", "value"),
+            "[parameters('stampWebExists')]",
+            "must receive stampApiExists as apiExists",
+            id="crossed-stamp-inputs",
+        ),
+        pytest.param(
+            ("stamp", "template", "resources", "existingWebImage", "condition"),
+            "[parameters('apiExists')]",
+            "existingWebImage must be gated by webExists",
+            id="web-lookup-guarded-by-api",
+        ),
+        pytest.param(
+            ("stamp", "template", "resources", "existingApiImage", "properties", "parameters", "containerName", "value"),
+            "gis-web",
+            "exact gis-api container name",
+            id="api-lookup-selects-web-container",
+        ),
+        pytest.param(
+            ("stamp", "template", "resources", "existingWebImage", "properties", "template", "outputs", "image", "value"),
+            "[first(reference(resourceId('Microsoft.App/containerApps', parameters('appName')), "
+            "'2024-03-01').template.containers).image]",
+            "must return the first matching container image",
+            id="lookup-uses-first-container-without-filter",
+        ),
+        pytest.param(
+            ("stamp", "template", "resources", "gisWebApp", "properties", "template", "containers", 0, "image"),
+            "[if(parameters('webExists'), variables('bootstrapImage'), reference('existingWebImage').outputs.image.value)]",
+            "gis-web must use its own existing image when webExists is true",
+            id="web-app-reverts-existing-image",
+        ),
+    ],
+)
+def test_infra_stamp_image_preservation_rejects_regressions(
+    compiled_infra_main: tuple[dict[str, Any], dict[str, Any]],
+    path: tuple[str | int, ...],
+    replacement: str,
+    error: str,
+) -> None:
+    main_arm, params_doc = deepcopy(compiled_infra_main)
+    stamp = next(
+        resource["properties"]
+        for resource in main_arm["resources"]
+        if resource.get("condition") == "[equals(parameters('tenantIsolationMode'), 'DEPLOYMENT_STAMP')]"
+    )
+    target: Any = {"azd": params_doc, "stamp": stamp}
+    for part in path[:-1]:
+        target = target[part]
+    target[path[-1]] = replacement
+
+    with pytest.raises(ValueError, match=error):
+        validate_infra.validate_main_arm_ast(main_arm, params_doc)

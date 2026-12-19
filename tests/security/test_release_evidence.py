@@ -4,12 +4,128 @@ import errno
 import json
 import subprocess
 import sys
+import traceback
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from jobs import anchor_audit_ledger as ledger
 from tests.security import run_quality_gates as gates
+
+LEDGER_POSTGRES_DSN = (
+    "postgresql://ledger_worker@fixture.postgres.database.azure.com/gis?sslmode=verify-full&sslrootcert=system"
+)
+LEDGER_POSTGRES_IDENTITY = "11111111-1111-4111-8111-111111111111"
+LEDGER_SERVICE_IDENTITY = "22222222-2222-4222-8222-222222222222"
+
+
+@pytest.fixture()
+def ledger_worker_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pin = tmp_path / "service-pinned.pem"
+    pin.write_text("synthetic pinned certificate", encoding="ascii")
+    monkeypatch.setenv("GIS_LEDGER_ENDPOINT", "https://fixture.confidential-ledger.azure.com")
+    monkeypatch.setenv("GIS_LEDGER_SERVICE_CERTIFICATE", str(pin))
+    monkeypatch.setenv("GIS_LEDGER_MANAGED_IDENTITY_CLIENT_ID", LEDGER_SERVICE_IDENTITY)
+    monkeypatch.delenv("GIS_LEDGER_POSTGRES_MANAGED_IDENTITY_CLIENT_ID", raising=False)
+    for name in ("PGSERVICE", "PGSERVICEFILE", "PGHOSTADDR", "PGPASSWORD", "PGPASSFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(ledger, "TemporaryDirectory", lambda **_: nullcontext(tmp_path))
+    monkeypatch.setattr(ledger, "ManagedIdentityCredential", MagicMock())
+    monkeypatch.setattr(ledger, "ConfidentialLedgerClient", MagicMock())
+    certificate = Mock()
+    certificate.public_key.return_value = Mock(spec=ledger.EllipticCurvePublicKey)
+    certificate.fingerprint.return_value = bytes(32)
+    monkeypatch.setattr(ledger.x509, "load_pem_x509_certificates", Mock(return_value=[certificate]))
+
+
+@pytest.mark.usefixtures("ledger_worker_environment")
+@pytest.mark.parametrize(("opt_in", "dedicated_role"), [(False, True), (True, True), (True, False)])
+def test_ledger_worker_database_identity_keeps_role_preflight(
+    opt_in: bool, dedicated_role: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dsn = LEDGER_POSTGRES_DSN if opt_in else "postgresql://ledger_worker:fixture-local-password@localhost/gis"
+    monkeypatch.setenv("GIS_LEDGER_DATABASE_URL", dsn)
+    if opt_in:
+        monkeypatch.setenv("GIS_LEDGER_POSTGRES_MANAGED_IDENTITY_CLIENT_ID", LEDGER_POSTGRES_IDENTITY)
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.execute.return_value.fetchone.side_effect = [(dedicated_role,), None]
+    local_connect = Mock(return_value=connection)
+    managed_connect = Mock(return_value=connection)
+    monkeypatch.setattr(ledger.psycopg, "connect", local_connect)
+    monkeypatch.setattr(ledger, "connect_postgres", managed_connect)
+
+    if dedicated_role:
+        assert ledger.main() == 0
+    else:
+        with pytest.raises(RuntimeError, match="dedicated, non-owner database login"):
+            ledger.main()
+
+    ledger.ManagedIdentityCredential.assert_called_once_with(client_id=LEDGER_SERVICE_IDENTITY)
+    if opt_in:
+        managed_connect.assert_called_once_with(
+            dsn, managed_identity_client_id=LEDGER_POSTGRES_IDENTITY, connect_timeout=5, autocommit=True,
+        )
+        local_connect.assert_not_called()
+    else:
+        local_connect.assert_called_once_with(dsn, connect_timeout=5, autocommit=True)
+        managed_connect.assert_not_called()
+    queries = [call.args[0] for call in connection.execute.call_args_list]
+    assert "gis_ledger_worker_role" in queries[0]
+    if dedicated_role:
+        assert "gis_audit.ledger_outbox" in queries[-1]
+    else:
+        assert len(queries) == 1
+
+
+@pytest.mark.usefixtures("ledger_worker_environment")
+@pytest.mark.parametrize("identity", ["", LEDGER_POSTGRES_IDENTITY])
+def test_ledger_worker_rejects_unsafe_identity_configuration_without_credentials(
+    identity: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "fixture-postgres-password"
+    dsn = LEDGER_POSTGRES_DSN.replace("ledger_worker@", f"ledger_worker:{secret}@") if identity else LEDGER_POSTGRES_DSN
+    monkeypatch.setenv("GIS_LEDGER_DATABASE_URL", dsn)
+    monkeypatch.setenv("GIS_LEDGER_POSTGRES_MANAGED_IDENTITY_CLIENT_ID", identity)
+    local_connect, managed_connect = Mock(), Mock()
+    monkeypatch.setattr(ledger.psycopg, "connect", local_connect)
+    monkeypatch.setattr(ledger, "connect_postgres", managed_connect)
+
+    with pytest.raises(ValueError) as error:
+        ledger.main()
+
+    for output in ("".join(traceback.format_exception(error.value)), caplog.text):
+        assert dsn not in output
+        assert secret not in output
+    local_connect.assert_not_called()
+    managed_connect.assert_not_called()
+    ledger.ManagedIdentityCredential.assert_not_called()
+    ledger.ConfidentialLedgerClient.assert_not_called()
+
+
+@pytest.mark.usefixtures("ledger_worker_environment")
+def test_ledger_worker_authentication_failure_is_redacted_without_fallback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "fixture-postgres-access-token"
+    monkeypatch.setenv("GIS_LEDGER_DATABASE_URL", LEDGER_POSTGRES_DSN)
+    monkeypatch.setenv("GIS_LEDGER_POSTGRES_MANAGED_IDENTITY_CLIENT_ID", LEDGER_POSTGRES_IDENTITY)
+    local_connect = Mock()
+    monkeypatch.setattr(ledger.psycopg, "connect", local_connect)
+    monkeypatch.setattr(ledger, "connect_postgres", Mock(
+        side_effect=ledger.psycopg.OperationalError(f"Connection failed: {LEDGER_POSTGRES_DSN} {secret}"),
+    ))
+
+    with pytest.raises(RuntimeError, match="could not connect to Postgres using managed identity") as error:
+        ledger.main()
+
+    for output in ("".join(traceback.format_exception(error.value)), caplog.text):
+        assert LEDGER_POSTGRES_DSN not in output
+        assert secret not in output
+    local_connect.assert_not_called()
 
 
 @pytest.mark.parametrize(("audit_status", "audit_output", "error"), [
@@ -110,20 +226,94 @@ def isolated_evidence_database(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, "postgresql://test:fixture-timeout-password@127.0.0.1/test")
 
 
-@pytest.mark.usefixtures("isolated_evidence_database")
-def test_postgis_evidence_requires_the_live_bff_case(monkeypatch: pytest.MonkeyPatch) -> None:
+BFF_JUNIT_CASE = (
+    '<testcase classname="tests.integration.test_postgis_and_jobs" '
+    'name="test_bff_round_trip_uses_postgis">{outcome}</testcase>'
+)
+
+
+def _stub_pytest_junit(
+    monkeypatch: pytest.MonkeyPatch, xml: str | None, *, status: gates.Status = "PASS",
+) -> None:
     def run(cmd: list[str], *, timeout: int):
-        report_arg = next(arg for arg in cmd if arg.startswith("--junitxml="))
-        Path(report_arg.split("=", 1)[1]).write_text(
-            '<testsuites><testsuite><testcase name="unrelated_test"/></testsuite></testsuites>', encoding="utf-8",
-        )
-        return "PASS", "", "", 0.1
+        if xml is not None:
+            report_arg = next(arg for arg in cmd if arg.startswith("--junitxml="))
+            Path(report_arg.split("=", 1)[1]).write_text(xml, encoding="utf-8")
+        return status, "", "", 0.1
 
     monkeypatch.setattr(gates, "_run_cmd", run)
+
+
+@pytest.mark.usefixtures("isolated_evidence_database")
+@pytest.mark.parametrize(("testcases", "passed", "skipped"), [
+    pytest.param(BFF_JUNIT_CASE.format(outcome=""), True, 0, id="exact"),
+    pytest.param(BFF_JUNIT_CASE.format(outcome="").replace("tests.integration.", "unrelated."), False, 0, id="wrong-class"),
+    pytest.param(BFF_JUNIT_CASE.format(outcome="").replace('_postgis"', '_postgis[param]"'), False, 0, id="parameterized"),
+    pytest.param(BFF_JUNIT_CASE.format(outcome="") * 2, False, 0, id="duplicate"),
+    pytest.param(BFF_JUNIT_CASE.format(outcome="<skipped/>"), False, 1, id="skipped"),
+    pytest.param(BFF_JUNIT_CASE.format(outcome="<failure/>"), False, 0, id="failed"),
+    pytest.param(BFF_JUNIT_CASE.format(outcome="<error/>"), False, 0, id="errored"),
+])
+def test_postgis_evidence_requires_the_exact_live_bff_case(
+    testcases: str, passed: bool, skipped: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_pytest_junit(monkeypatch, f"<testsuites><testsuite>{testcases}</testsuite></testsuites>")
+    evidence = gates.verify_pytest_and_coverage()
+    assert evidence["status"] == ("PASS" if passed else "FAIL")
+    assert evidence["live_bff_postgis_passed"] is passed
+    assert evidence["skipped"] == skipped
+    if passed:
+        assert evidence["failed_tests"] == []
+    else:
+        assert "required live BFF/PostGIS test" in evidence["output_tail"]
+
+
+@pytest.mark.usefixtures("isolated_evidence_database")
+@pytest.mark.parametrize("command_status", ["PASS", "FAIL"])
+def test_postgis_evidence_records_only_failed_and_errored_test_identities(
+    command_status: gates.Status, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bff = BFF_JUNIT_CASE.format(outcome="")
+    _stub_pytest_junit(
+        monkeypatch,
+        f"""<testsuites><testsuite>{bff}
+          <testcase classname="tests.integration.test_fixture" name="test_http[tenant-a]">
+            <failure message="fixture-junit-failure-message">fixture-junit-failure-traceback</failure>
+            <system-out>fixture-junit-captured-output</system-out>
+          </testcase>
+          <testcase classname="" name="test_collection.py">
+            <error message="fixture-junit-error-message">fixture-junit-error-traceback</error>
+          </testcase>
+        </testsuite></testsuites>""",
+        status=command_status,
+    )
+    evidence = gates.verify_pytest_and_coverage()
+    assert evidence["status"] == "FAIL"
+    assert evidence["live_bff_postgis_passed"] is True
+    assert evidence["skipped"] == 0
+    assert evidence["failed_tests"] == [
+        {"classname": "tests.integration.test_fixture", "name": "test_http[tenant-a]", "outcome": "failure"},
+        {"classname": "", "name": "test_collection.py", "outcome": "error"},
+    ]
+    assert "fixture-junit-" not in json.dumps(evidence)
+
+
+@pytest.mark.usefixtures("isolated_evidence_database")
+@pytest.mark.parametrize("xml", [
+    pytest.param(None, id="missing"),
+    pytest.param("<testsuites", id="malformed"),
+    pytest.param(f"<other><testsuite>{BFF_JUNIT_CASE.format(outcome='')}</testsuite></other>", id="not-junit"),
+])
+def test_postgis_evidence_fails_closed_without_usable_junit(
+    xml: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_pytest_junit(monkeypatch, xml)
     evidence = gates.verify_pytest_and_coverage()
     assert evidence["status"] == "FAIL"
     assert evidence["live_bff_postgis_passed"] is False
-    assert "required live BFF/PostGIS test" in evidence["output_tail"]
+    assert evidence["skipped"] is None
+    assert evidence["failed_tests"] is None
+    assert "The pytest JUnit report is missing, unreadable, or invalid" in evidence["output_tail"]
 
 
 @pytest.mark.usefixtures("isolated_evidence_database")
@@ -160,9 +350,10 @@ def test_release_evidence_is_written_after_tool_failures(
     assert gates.main() == 1
     raw_report = output.read_text(encoding="utf-8")
     assert "fixture-timeout-password" not in raw_report
-    assert "fixture-timeout-password" not in capsys.readouterr().out
+    assert capsys.readouterr().out == raw_report
     report = json.loads(raw_report)
     results = {gate["gate"]: gate for gate in report["verification_gates"]}
+    assert report["schema_version"] == "3.4.0"
     assert report["overall_local_ci_status"] == "FAIL"
     assert report["source_provenance"]["status"] == "BLOCKED"
     assert report["source_provenance"]["start"] is None
@@ -172,6 +363,7 @@ def test_release_evidence_is_written_after_tool_failures(
     assert "psql timed out" in results["postgis_sql_invariants_nonowner"]["output"]
     assert results["postgis_runtime_and_pytest"]["status"] == "FAIL"
     assert results["postgis_runtime_and_pytest"]["skipped"] is None
+    assert results["postgis_runtime_and_pytest"]["failed_tests"] is None
     assert results["model_differential_three_lanes"]["status"] == "PASS"
 
 
@@ -251,6 +443,8 @@ def test_release_provenance_detects_drift_in_a_dirty_worktree(
         assert report["overall_local_ci_status"] == source["status"] == "PASS"
         assert source["scope"] == "local_worktree"
         assert source["start"] == source["end"]
+        live_gates = {gate["gate"]: gate["status"] for gate in report["live_cloud_gates"]}
+        assert report["production_release_status"] == live_gates["azure_stamp_api_live_authentication"] == "BLOCKED"
 
 
 @pytest.mark.parametrize(("checkout", "status"), [

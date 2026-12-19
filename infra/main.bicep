@@ -24,13 +24,83 @@ param tenantIsolationMode string = 'DEPLOYMENT_STAMP'
 @description('Tenant or Stamp identifier')
 param stampId string = 'mitsui'
 
-@description('Enable Microsoft Fabric OneLake Zero-ETL CDC Mirroring')
-param enableFabricMirroring bool = true
+@description('Record a request for separately configured Fabric mirroring on a dedicated stamp. This template does not enable mirroring.')
+param enableFabricMirroring bool = false
 
 @description('Provision dedicated PostgreSQL 17 Flexible Server instance')
 param deployPostgresFlexibleServer bool = false
 
+@description('Whether the target stamp API app exists, detected by azd before provisioning.')
+param stampApiExists bool = false
+
+@description('Whether the target stamp Web app exists, detected by azd before provisioning.')
+param stampWebExists bool = false
+
+@description('Short name of the existing Azure public-cloud PostgreSQL server for the stamp API.')
+@maxLength(63)
+param stampPostgresServerName string = ''
+
+@description('Database on the existing stamp PostgreSQL server.')
+param stampPostgresDatabase string = ''
+
+@description('Raw PostgreSQL login role already mapped to the stamp API database identity.')
+param stampPostgresUser string = ''
+
+@description('Resource group of the existing dedicated stamp API database identity, in this subscription.')
+param stampPostgresIdentityResourceGroup string = ''
+
+@description('Name of the existing user-assigned stamp API database identity.')
+param stampPostgresIdentityName string = ''
+
+@description('Exact issuer of the API bearer tokens, independent of the database identity.')
+param stampJwtIssuer string = ''
+
+@description('Exact audience of the API bearer tokens, independent of the database identity.')
+param stampJwtAudience string = ''
+
+@description('Base64-encoded RSA public PEM used to verify the stamp API bearer tokens. Never supply a private key.')
+@secure()
+param stampJwtPublicKeyBase64 string = ''
+
 var resourceToken = take(toLower(uniqueString(subscription().id, environmentName, location, stampId)), 12)
+var resourceGroupName = 'rg-gis-${environmentName}'
+
+// All blank omits runtime settings; any nonblank input requires a complete configuration.
+var stampApiRuntimeConfigured = tenantIsolationMode == 'DEPLOYMENT_STAMP' && !empty(join([
+  stampPostgresServerName
+  stampPostgresDatabase
+  stampPostgresUser
+  stampPostgresIdentityResourceGroup
+  stampPostgresIdentityName
+  stampJwtIssuer
+  stampJwtAudience
+  stampJwtPublicKeyBase64
+], ''))
+var postgresServerLabel = toLower(stampPostgresServerName)
+var validPostgresServerLabel = !startsWith(postgresServerLabel, '-') && !endsWith(postgresServerLabel, '-') && empty(filter(
+  range(0, length(postgresServerLabel)),
+  i => !contains('abcdefghijklmnopqrstuvwxyz0123456789-', substring(postgresServerLabel, i, 1))
+))
+var usesSharedStampIdentity = toLower(trim(stampPostgresIdentityResourceGroup)) == toLower(resourceGroupName) && toLower(trim(stampPostgresIdentityName)) == 'id-gis-${resourceToken}'
+var jwtPublicKeyPem = replace(trim(base64ToString(stampJwtPublicKeyBase64)), '\r\n', '\n')
+var jwtPemLines = split(jwtPublicKeyPem, '\n')
+var jwtPemBody = join(skip(take(jwtPemLines, length(jwtPemLines) - 1), 1), '')
+var hasPublicKeyEnvelope = first(jwtPemLines) == '-----BEGIN PUBLIC KEY-----' && last(jwtPemLines) == '-----END PUBLIC KEY-----'
+var hasRsaPublicKeyEnvelope = first(jwtPemLines) == '-----BEGIN RSA PUBLIC KEY-----' && last(jwtPemLines) == '-----END RSA PUBLIC KEY-----'
+var isJwtPublicPem = !empty(jwtPemBody) && !contains(jwtPemBody, '-') && (hasPublicKeyEnvelope || hasRsaPublicKeyEnvelope)
+
+// Invalid fields are rejected by the module's nonempty parameter constraints.
+var stampApiRuntimeConfig = stampApiRuntimeConfigured ? {
+  postgresServerName: validPostgresServerLabel ? postgresServerLabel : ''
+  postgresDatabase: empty(trim(stampPostgresDatabase)) ? '' : stampPostgresDatabase
+  postgresUser: empty(trim(stampPostgresUser)) ? '' : stampPostgresUser
+  postgresIdentityResourceGroup: trim(stampPostgresIdentityResourceGroup)
+  postgresIdentityName: usesSharedStampIdentity ? '' : trim(stampPostgresIdentityName)
+  jwtIssuer: trim(stampJwtIssuer) == stampJwtIssuer ? stampJwtIssuer : ''
+  jwtAudience: trim(stampJwtAudience) == stampJwtAudience ? stampJwtAudience : ''
+  jwtPublicKeyPem: isJwtPublicPem ? jwtPublicKeyPem : ''
+} : null
+
 var commonTags = {
   'azd-env-name': environmentName
   workload: 'real-estate-gis-framework'
@@ -40,7 +110,7 @@ var commonTags = {
 }
 
 resource rg 'Microsoft.Resources/resourceGroups@2023-07-01' = {
-  name: 'rg-gis-${environmentName}'
+  name: resourceGroupName
   location: location
   tags: commonTags
 }
@@ -55,8 +125,10 @@ module deploymentStamp './modules/deployment-stamp.bicep' = if (tenantIsolationM
     tags: commonTags
     stampId: stampId
     resourceToken: resourceToken
-    enableFabricMirroring: enableFabricMirroring
     deployPostgresFlexibleServer: deployPostgresFlexibleServer
+    apiExists: stampApiExists
+    webExists: stampWebExists
+    apiRuntimeConfig: stampApiRuntimeConfig
   }
 }
 
@@ -69,7 +141,6 @@ module sharedRlsCluster './modules/shared-rls-cluster.bicep' = if (tenantIsolati
     location: location
     tags: commonTags
     resourceToken: resourceToken
-    enableFabricMirroring: enableFabricMirroring
     deployPostgresFlexibleServer: deployPostgresFlexibleServer
   }
 }
@@ -81,6 +152,11 @@ output AZURE_CONTAINER_REGISTRY_ENDPOINT string = 'crgis${resourceToken}.azurecr
 output AZURE_KEY_VAULT_NAME string = take('kv-st-${stampId}-${resourceToken}', 24)
 output SERVICE_GIS_API_NAME string = 'ca-gis-api-${resourceToken}'
 output SERVICE_GIS_WEB_NAME string = 'ca-gis-web-${resourceToken}'
+@description('Whether the stamp API runtime configuration was applied, not whether the API is ready.')
+output GIS_STAMP_API_RUNTIME_CONFIGURED bool = tenantIsolationMode == 'DEPLOYMENT_STAMP' ? deploymentStamp!.outputs.apiRuntimeConfigured : false
 output selectedIsolationMode string = tenantIsolationMode
-output fabricMirroringEnabled bool = enableFabricMirroring
+@description('Whether this deployment enables mirroring, not the status of any external connector.')
+output fabricMirroringEnabled bool = false
+@description('Whether external mirroring was requested for a dedicated stamp. No Fabric resources are deployed.')
+output fabricMirroringRequested bool = tenantIsolationMode == 'DEPLOYMENT_STAMP' && enableFabricMirroring
 

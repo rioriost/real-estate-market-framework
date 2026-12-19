@@ -1,6 +1,6 @@
 // =============================================================================
 // infra/modules/shared-rls-cluster.bicep
-// Shared Multi-Tenant Pool + FORCE ROW LEVEL SECURITY (Selectable Mode: SHARED_RLS)
+// Shared PostgreSQL infrastructure (Selectable Mode: SHARED_RLS)
 // =============================================================================
 
 targetScope = 'resourceGroup'
@@ -9,7 +9,6 @@ param name string = 'shared'
 param location string = resourceGroup().location
 param tags object = {}
 param resourceToken string
-param enableFabricMirroring bool = true
 param deployPostgresFlexibleServer bool = false
 
 var enforcedTags = union(tags, {
@@ -58,7 +57,7 @@ resource sharedStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   }
 }
 
-// Shared HorizonDB Cluster enforcing FORCE ROW LEVEL SECURITY (`gis_app_role NOBYPASSRLS`)
+// Optional server. SQL migrations configure FORCE ROW LEVEL SECURITY and scoped roles.
 resource sharedHorizonDb 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview' = if (deployPostgresFlexibleServer) {
   name: 'hdb-shared-rls-${resourceToken}'
   location: location
@@ -91,7 +90,8 @@ resource sharedHorizonDb 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-p
   }
 }
 
-output sharedHorizonDbFqdn string = 'hdb-shared-rls-${resourceToken}.postgres.database.azure.com'
-output rlsPolicyEnforcement string = 'FORCE_ROW_LEVEL_SECURITY_ACTIVE'
-output fabricMirrorStatus string = enableFabricMirroring ? 'ENABLED_ONELAKE_RLS' : 'DISABLED'
+@description('FQDN of the PostgreSQL server deployed by this module, or empty when no server is deployed.')
+output sharedHorizonDbFqdn string = deployPostgresFlexibleServer ? sharedHorizonDb!.properties.fullyQualifiedDomainName : ''
+@description('ARM provisions infrastructure; the SQL migrations and non-owner role tests establish RLS enforcement.')
+output rlsPolicyEnforcement string = 'NOT_VERIFIED_BY_ARM'
 

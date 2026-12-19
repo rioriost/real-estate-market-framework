@@ -15,10 +15,40 @@
       "value": "mitsui"
     },
     "enableFabricMirroring": {
-      "value": true
+      "value": false
     },
     "deployPostgresFlexibleServer": {
       "value": false
+    },
+    "stampApiExists": {
+      "value": "${SERVICE_GIS_API_RESOURCE_EXISTS=false}"
+    },
+    "stampWebExists": {
+      "value": "${SERVICE_GIS_WEB_RESOURCE_EXISTS=false}"
+    },
+    "stampPostgresServerName": {
+      "value": "${GIS_STAMP_POSTGRES_SERVER_NAME=}"
+    },
+    "stampPostgresDatabase": {
+      "value": "${GIS_STAMP_POSTGRES_DATABASE=}"
+    },
+    "stampPostgresUser": {
+      "value": "${GIS_STAMP_POSTGRES_USER=}"
+    },
+    "stampPostgresIdentityResourceGroup": {
+      "value": "${GIS_STAMP_POSTGRES_IDENTITY_RESOURCE_GROUP=}"
+    },
+    "stampPostgresIdentityName": {
+      "value": "${GIS_STAMP_POSTGRES_IDENTITY_NAME=}"
+    },
+    "stampJwtIssuer": {
+      "value": "${GIS_JWT_ISSUER=}"
+    },
+    "stampJwtAudience": {
+      "value": "${GIS_JWT_AUDIENCE=}"
+    },
+    "stampJwtPublicKeyBase64": {
+      "value": "${GIS_JWT_RS256_PUBLIC_KEY_BASE64=}"
     }
   }
 }

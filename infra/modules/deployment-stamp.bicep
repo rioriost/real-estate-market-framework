@@ -1,7 +1,7 @@
 // =============================================================================
 // infra/modules/deployment-stamp.bicep
 // Dedicated Tenant Stamp Architecture (Default Mode: DEPLOYMENT_STAMP)
-// Provisions dedicated VNet, Key Vault CMK, Storage, HorizonDB (PostgreSQL 17 + PostGIS),
+// Provisions dedicated VNet, Key Vault, Storage, optional PostgreSQL 17 server,
 // Container Registry, Container Apps Environment, and gis-api + gis-web ACA services.
 // =============================================================================
 
@@ -12,22 +12,55 @@ param location string = resourceGroup().location
 param tags object = {}
 param stampId string = name
 param resourceToken string
-param enableFabricMirroring bool = true
 param deployPostgresFlexibleServer bool = false
+param apiExists bool
+param webExists bool
+
+@sealed()
+type ApiRuntimeConfig = {
+  @minLength(1)
+  @maxLength(63)
+  postgresServerName: string
+  @minLength(1)
+  postgresDatabase: string
+  @minLength(1)
+  postgresUser: string
+  @minLength(1)
+  postgresIdentityResourceGroup: string
+  @minLength(1)
+  postgresIdentityName: string
+  @minLength(1)
+  jwtIssuer: string
+  @minLength(1)
+  jwtAudience: string
+  @minLength(1)
+  jwtPublicKeyPem: string
+}
+
+@description('Complete production runtime configuration, or null for the placeholder.')
+param apiRuntimeConfig ApiRuntimeConfig?
+
+var apiRuntimeConfigured = apiRuntimeConfig != null
+var postgresDsn = apiRuntimeConfigured
+  ? 'postgresql://${uriComponent(apiRuntimeConfig!.postgresUser)}@${apiRuntimeConfig!.postgresServerName}.postgres.database.azure.com:5432/${uriComponent(apiRuntimeConfig!.postgresDatabase)}?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt'
+  : ''
 
 var enforcedTags = union(tags, {
   SecurityControl: 'Ignore'
   CostControl: 'Ignore'
 })
 
-var keyVaultSecretsUserRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
-var keyVaultCryptoEncryptionUserRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'e147488a-f6f5-4113-8e2d-b22465e65bf6')
 var acrPullRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')
 
 resource managedIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-gis-${resourceToken}'
   location: location
   tags: enforcedTags
+}
+
+resource apiPostgresIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = if (apiRuntimeConfigured) {
+  name: apiRuntimeConfig!.postgresIdentityName
+  scope: resourceGroup(apiRuntimeConfig!.postgresIdentityResourceGroup)
 }
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
@@ -112,26 +145,6 @@ resource kvAuditLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' 
         enabled: true
       }
     ]
-  }
-}
-
-resource kvSecretsRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(stampKeyVault.id, managedIdentity.id, keyVaultSecretsUserRoleId)
-  scope: stampKeyVault
-  properties: {
-    principalId: managedIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: keyVaultSecretsUserRoleId
-  }
-}
-
-resource kvCryptoRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(stampKeyVault.id, managedIdentity.id, keyVaultCryptoEncryptionUserRoleId)
-  scope: stampKeyVault
-  properties: {
-    principalId: managedIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: keyVaultCryptoEncryptionUserRoleId
   }
 }
 
@@ -226,17 +239,39 @@ resource acaEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
   }
 }
 
+var apiAppName = 'ca-gis-api-${resourceToken}'
+var webAppName = 'ca-gis-web-${resourceToken}'
+var bootstrapImage = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+module existingApiImage './existing-container-image.bicep' = if (apiExists) {
+  name: 'read-gis-api-image-${resourceToken}'
+  params: {
+    appName: apiAppName
+    containerName: 'gis-api'
+  }
+}
+
+module existingWebImage './existing-container-image.bicep' = if (webExists) {
+  name: 'read-gis-web-image-${resourceToken}'
+  params: {
+    appName: webAppName
+    containerName: 'gis-web'
+  }
+}
+
 resource gisApiApp 'Microsoft.App/containerApps@2024-03-01' = {
-  name: 'ca-gis-api-${resourceToken}'
+  name: apiAppName
   location: location
   tags: union(enforcedTags, {
     'azd-service-name': 'gis-api'
   })
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: {
+    userAssignedIdentities: union({
       '${managedIdentity.id}': {}
-    }
+    }, apiRuntimeConfigured ? {
+      '${apiPostgresIdentity.id}': {}
+    } : {})
   }
   properties: {
     managedEnvironmentId: acaEnv.id
@@ -259,12 +294,12 @@ resource gisApiApp 'Microsoft.App/containerApps@2024-03-01' = {
       containers: [
         {
           name: 'gis-api'
-          image: 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+          image: apiExists ? existingApiImage!.outputs.image : bootstrapImage
           resources: {
             cpu: json('0.5')
             memory: '1Gi'
           }
-          env: [
+          env: concat([
             {
               name: 'PORT'
               value: '8000'
@@ -293,7 +328,28 @@ resource gisApiApp 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'KEY_VAULT_URI'
               value: stampKeyVault.properties.vaultUri
             }
-          ]
+          ], apiRuntimeConfigured ? [
+            {
+              name: 'DATABASE_URL'
+              value: postgresDsn
+            }
+            {
+              name: 'GIS_POSTGRES_MANAGED_IDENTITY_CLIENT_ID'
+              value: apiPostgresIdentity!.properties.clientId
+            }
+            {
+              name: 'GIS_JWT_ISSUER'
+              value: apiRuntimeConfig!.jwtIssuer
+            }
+            {
+              name: 'GIS_JWT_AUDIENCE'
+              value: apiRuntimeConfig!.jwtAudience
+            }
+            {
+              name: 'GIS_JWT_RS256_PUBLIC_KEY'
+              value: apiRuntimeConfig!.jwtPublicKeyPem
+            }
+          ] : [])
         }
       ]
       scale: {
@@ -308,7 +364,7 @@ resource gisApiApp 'Microsoft.App/containerApps@2024-03-01' = {
 }
 
 resource gisWebApp 'Microsoft.App/containerApps@2024-03-01' = {
-  name: 'ca-gis-web-${resourceToken}'
+  name: webAppName
   location: location
   tags: union(enforcedTags, {
     'azd-service-name': 'gis-web'
@@ -340,7 +396,7 @@ resource gisWebApp 'Microsoft.App/containerApps@2024-03-01' = {
       containers: [
         {
           name: 'gis-web'
-          image: 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+          image: webExists ? existingWebImage!.outputs.image : bootstrapImage
           resources: {
             cpu: json('0.5')
             memory: '1Gi'
@@ -380,10 +436,11 @@ resource gisWebApp 'Microsoft.App/containerApps@2024-03-01' = {
   ]
 }
 
-output stampHorizonDbFqdn string = 'hdb-stamp-${stampId}-${resourceToken}.postgres.database.azure.com'
+@description('FQDN of the PostgreSQL server deployed by this module, or empty when no server is deployed.')
+output stampHorizonDbFqdn string = deployPostgresFlexibleServer ? stampHorizonDb!.properties.fullyQualifiedDomainName : ''
 output stampKeyVaultUri string = stampKeyVault.properties.vaultUri
 output stampStorageName string = stampStorage.name
 output gisApiUri string = 'https://${gisApiApp.properties.configuration.ingress.fqdn}'
 output gisWebUri string = 'https://${gisWebApp.properties.configuration.ingress.fqdn}'
-output fabricMirrorStatus string = enableFabricMirroring ? 'ENABLED_DEDICATED_WORKSPACE' : 'DISABLED'
+output apiRuntimeConfigured bool = apiRuntimeConfigured
 

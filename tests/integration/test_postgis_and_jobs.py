@@ -39,7 +39,7 @@ from requests import Response, Session
 from api.demo.fixtures_repo import PiiShreddedError
 from api.repositories.postgis_repo import PiiErasurePendingError, PostGISRepository
 from api.security import pii_keys
-from api.security.principal import mint_signed_jwt
+from api.security.principal import mint_signed_jwt, validate_production_auth
 from api.server import create_api_server
 from jobs import anchor_audit_ledger as ledger
 from jobs.ingest_and_worker import (
@@ -51,6 +51,7 @@ from jobs.ingest_and_worker import (
 )
 from tests.integration import benchmark_postgis_http as benchmark
 from tests.integration import compare_postgis_benchmarks as benchmark_comparison
+from tests.jwt_fixtures import sign_rs256_test_jwt
 from tests.security import postgis_preflight
 
 ADMIN_DSN = os.environ.get("GIS_ADMIN_DATABASE_URL", "")
@@ -102,12 +103,76 @@ def verified_postgis_fixture() -> None:
         pytest.fail(f"Disposable PostGIS fixture preflight: {evidence['error']}")
 
 
+@pytest.mark.parametrize(("publication", "allowed"), [
+    ("pub_fabric_onelake_gis", True),
+    ("fabric_fixture_multi", False),
+    ("fabric_fixture_untracked", False),
+    (None, False),
+])
+def test_fabric_publication_verifier_requires_the_selected_snapshot_only(
+    verified_postgis_fixture: None, publication: str | None, allowed: bool,
+) -> None:
+    args = ["psql", ADMIN_DSN, "-XqAt", "-v", "ON_ERROR_STOP=1"]
+    if publication is not None:
+        args.extend(("-v", f"fabric_publication={publication}"))
+    result = subprocess.run(
+        [
+            *args,
+            "-c", "BEGIN; CREATE PUBLICATION fabric_fixture_multi FOR TABLE "
+            "gis_core.fabric_sales_snapshot, gis_core.dataset_release;",
+            "-f", str(REPO_ROOT / "infra/fabric/verify-onelake-publication.sql"),
+            "-c", "ROLLBACK;",
+        ],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    if allowed:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "PASS"
+    else:
+        assert result.returncode == 3
+        assert "FABRIC_PUBLICATION_NOT_SNAPSHOT_ONLY" in result.stderr
+        assert not result.stdout.strip()
+
+
 def _mark_key_volume(directory: Path) -> str:
     volume_id = uuid4().hex
     marker = directory / pii_keys.VOLUME_ID_FILE
     marker.write_text(f"{volume_id}\n", encoding="ascii")
     marker.chmod(0o600)
     return volume_id
+
+
+def test_release_safety_migration_preserves_legacy_keys_hidden_from_owner(verified_postgis_fixture: None) -> None:
+    migration = (REPO_ROOT / "db" / "migrations" / "006_release_safety.sql").read_bytes()
+    with psycopg.connect(ADMIN_DSN, autocommit=True) as conn, conn.transaction(force_rollback=True):
+        conn.execute(
+            """
+            CREATE ROLE gis_pii_migration_test_owner NOLOGIN NOBYPASSRLS;
+            GRANT USAGE ON SCHEMA gis_core TO gis_pii_migration_test_owner;
+            GRANT USAGE, CREATE ON SCHEMA owner_pii TO gis_pii_migration_test_owner;
+            SET LOCAL ROLE gis_pii_migration_test_owner;
+            CREATE TABLE owner_pii.parcel_encryption_key (tenant_id TEXT NOT NULL, dek_secret TEXT);
+            ALTER TABLE owner_pii.parcel_encryption_key ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE owner_pii.parcel_encryption_key FORCE ROW LEVEL SECURITY;
+            CREATE POLICY p_tenant_parcel_key ON owner_pii.parcel_encryption_key
+                USING (tenant_id = gis_core.current_tenant_id())
+                WITH CHECK (tenant_id = gis_core.current_tenant_id());
+            SET LOCAL app.current_tenant_id = 'synthetic-key-tenant';
+            INSERT INTO owner_pii.parcel_encryption_key VALUES ('synthetic-key-tenant', 'fixture-key');
+            RESET app.current_tenant_id;
+            """
+        )
+        assert conn.execute("SELECT dek_secret FROM owner_pii.parcel_encryption_key").fetchall() == []
+        with pytest.raises(psycopg.errors.RaiseException) as blocked, conn.transaction():
+            conn.execute(migration)
+        assert blocked.value.diag.message_primary == (
+            "LEGACY_PII_REQUIRES_MIGRATION: re-import from a trusted source and retire legacy snapshots before enabling PII"
+        )
+        assert conn.execute(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'owner_pii.parcel_encryption_key'::regclass"
+        ).fetchone() == (True, True)
+        conn.execute("SET LOCAL app.current_tenant_id = 'synthetic-key-tenant'")
+        assert conn.execute("SELECT dek_secret FROM owner_pii.parcel_encryption_key").fetchall() == [("fixture-key",)]
 
 
 @pytest.mark.parametrize("ledger_login", ["ledger", "application", "admin"])
@@ -679,6 +744,33 @@ def test_existing_parcel_key_is_replaced_only_after_successful_round_trip(
     assert managed.get(key_id) == dek
     assert dek not in (tmp_path / key_id).read_bytes()
     assert {p.name for p in tmp_path.iterdir()} == {key_id, pii_keys.VOLUME_ID_FILE}
+
+
+@pytest.mark.parametrize(("target", "mode", "expected"), [
+    ("volume", 0o500, "key volume must be owned"),
+    ("marker", 0o644, "volume identity marker must be owned"),
+])
+def test_managed_key_volume_refuses_permission_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_key_vault: Mock, target: str, mode: int, expected: str,
+) -> None:
+    monkeypatch.setenv("GIS_PII_KEY_DIRECTORY", str(tmp_path))
+    store = pii_keys.ParcelKeyStore.from_environment()
+    key_id, dek = uuid4().hex, os.urandom(32)
+    store.persist_new(key_id, dek)
+    changed_path, original_mode = (
+        (tmp_path, 0o700) if target == "volume" else (tmp_path / pii_keys.VOLUME_ID_FILE, 0o600)
+    )
+    changed_path.chmod(mode)
+    fake_key_vault.operation.reset_mock()
+    try:
+        with pytest.raises(pii_keys.KeyStoreUnavailable, match=expected):
+            store.get(key_id)
+        with pytest.raises(pii_keys.KeyStoreUnavailable, match=expected):
+            store.destroy(key_id)
+        fake_key_vault.operation.assert_not_called()
+    finally:
+        changed_path.chmod(original_mode)
+    assert store.get(key_id) == dek
 
 
 def test_key_erasure_uses_the_verified_directory_after_path_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2069,11 +2161,22 @@ def test_dataset_staging_and_in_memory_job_queue_edge_cases() -> None:
 
 def test_bff_round_trip_uses_postgis(postgis_repo: PostGISRepository, monkeypatch: pytest.MonkeyPatch) -> None:
     tenant = "tenant-mitsui-stamp"
+    issuer, audience = "https://issuer.example.test", "gis-fixture-api"
+    key = rsa.generate_private_key(65537, 2048)
+    public_pem = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("DATABASE_URL", postgis_repo.dsn)
     monkeypatch.setenv("STORAGE_MODE", "postgis")
     monkeypatch.setenv("DEMO_MODE", "false")
     monkeypatch.setenv("GIS_API_QUIET", "1")
-    token = mint_signed_jwt(tenant, "bff-fixture", "ANALYST")
+    monkeypatch.setenv("GIS_JWT_ISSUER", issuer)
+    monkeypatch.setenv("GIS_JWT_AUDIENCE", audience)
+    monkeypatch.setenv("GIS_JWT_RS256_PUBLIC_KEY", public_pem.decode("ascii"))
+    validate_production_auth()
+    claims = {
+        "iss": issuer, "aud": audience, "tid": tenant, "sub": "bff-fixture",
+        "roles": ["ANALYST"], "exp": int((datetime.now(UTC) + timedelta(minutes=5)).timestamp()),
+    }
 
     with create_api_server(port=0) as api:
         worker = Thread(target=api.serve_forever)
@@ -2085,7 +2188,9 @@ def test_bff_round_trip_uses_postgis(postgis_repo: PostGISRepository, monkeypatc
                 env={
                     "PATH": os.environ.get("PATH", os.defpath),
                     "GIS_API_UPSTREAM_URL": f"http://127.0.0.1:{api.server_port}",
-                    "GIS_TEST_BFF_TOKEN": token,
+                    "GIS_TEST_BFF_TOKEN": sign_rs256_test_jwt(key, claims),
+                    "GIS_TEST_BFF_WRONG_AUDIENCE_TOKEN": sign_rs256_test_jwt(key, {**claims, "aud": "other-api"}),
+                    "GIS_TEST_BFF_HS256_TOKEN": mint_signed_jwt(tenant, "bff-fixture", "ANALYST"),
                 },
                 capture_output=True,
                 text=True,
