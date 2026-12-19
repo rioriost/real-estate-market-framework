@@ -17,7 +17,7 @@ import json
 import os
 from datetime import date
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -28,13 +28,17 @@ from shapely.geometry import LineString, Point
 from api.demo.fixtures_repo import PiiShreddedError
 from api.domain.catchment import Mesh, Road, compute_spatial_catchment
 from api.security.pii_keys import KeyStoreUnavailable, ParcelKeyStore
+from api.security.postgres_auth import connect_postgres, validate_managed_identity_dsn
 
 
 class PiiErasurePendingError(RuntimeError):
     """The committed erasure request has not yet been completed."""
 
 
-def _normalize_pg_dsn(dsn: str) -> str:
+def _normalize_pg_dsn(dsn: str, managed_identity_client_id: str | None) -> str:
+    if managed_identity_client_id is not None:
+        validate_managed_identity_dsn(dsn, managed_identity_client_id)
+        return dsn
     if not dsn or "gssencmode=" in dsn:
         return dsn
     if dsn.startswith(("postgresql://", "postgres://")):
@@ -52,10 +56,36 @@ def _bind_idempotency(record: dict[str, Any], key: str | None) -> dict[str, Any]
 
 
 class PostGISRepository:
-    def __init__(self, dsn: str, admin_dsn: str | None = None, key_store: ParcelKeyStore | None = None) -> None:
-        self.dsn = _normalize_pg_dsn(dsn)
-        self.admin_dsn = _normalize_pg_dsn(admin_dsn) if admin_dsn else None
+    def __init__(
+        self,
+        dsn: str,
+        admin_dsn: str | None = None,
+        key_store: ParcelKeyStore | None = None,
+        *,
+        managed_identity_client_id: str | None = None,
+        admin_managed_identity_client_id: str | None = None,
+    ) -> None:
+        if admin_managed_identity_client_id is not None and not admin_dsn:
+            raise ValueError("GIS_PLATFORM_DATABASE_URL is required for the registration managed identity")
+        self.dsn = _normalize_pg_dsn(dsn, managed_identity_client_id)
+        self.admin_dsn = _normalize_pg_dsn(admin_dsn, admin_managed_identity_client_id) if admin_dsn else None
+        if (
+            managed_identity_client_id is not None
+            and admin_managed_identity_client_id is not None
+            and UUID(managed_identity_client_id) == UUID(admin_managed_identity_client_id)
+        ):
+            raise ValueError("Application and registration PostgreSQL managed identities must be distinct")
+        self._managed_identity_client_id = managed_identity_client_id
+        self._admin_managed_identity_client_id = admin_managed_identity_client_id
         self.key_store = key_store
+
+    def _connect(
+        self, *, connect_timeout: int | None = None, autocommit: bool = False
+    ) -> psycopg.Connection[tuple[Any, ...]]:
+        return connect_postgres(
+            self.dsn, managed_identity_client_id=self._managed_identity_client_id,
+            connect_timeout=connect_timeout, autocommit=autocommit,
+        )
 
     def _keys(self) -> ParcelKeyStore:
         return self.key_store or ParcelKeyStore.from_environment()
@@ -78,7 +108,7 @@ class PostGISRepository:
 
     def check_readiness(self) -> dict[str, Any]:
         """Check required PostGIS migrations and the application login for `/readyz`."""
-        with psycopg.connect(self.dsn, connect_timeout=3) as conn:
+        with self._connect(connect_timeout=3) as conn:
             row = conn.execute(
                 """
                 SELECT PostGIS_Full_Version(),
@@ -194,7 +224,7 @@ class PostGISRepository:
             }
 
     def list_tenants(self) -> list[dict[str, Any]]:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT t.tenant_id, t.display_name, t.isolation_mode,
@@ -218,7 +248,7 @@ class PostGISRepository:
             ]
 
     def get_tenant(self, tenant_id: str) -> dict[str, Any] | None:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             row = conn.execute(
                 """
@@ -263,7 +293,7 @@ class PostGISRepository:
         requested_zoom: int,
         purpose: str = "query",
     ) -> tuple[bool, int]:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             row = conn.execute(
                 """
@@ -292,7 +322,7 @@ class PostGISRepository:
         known_at: str,
         region_code: str,
     ) -> list[dict[str, Any]]:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             return self._read_sales_evidence(
                 conn, tenant_id, release_id, subject_lon, subject_lat, radius_m,
@@ -379,7 +409,7 @@ class PostGISRepository:
         status = str(run_record["status"])
         created_by = str(run_record["created_by"])
 
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id, created_by)
             try:
                 inserted = conn.execute(
@@ -435,7 +465,7 @@ class PostGISRepository:
         return run_record
 
     def get_analysis_run(self, tenant_id: str, run_id: str) -> dict[str, Any] | None:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             row = conn.execute(
                 """
@@ -463,7 +493,7 @@ class PostGISRepository:
         comment: str,
         actor_role: str,
     ) -> dict[str, Any]:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id, reviewer_id, actor_role)
             row = conn.execute(
                 """
@@ -517,7 +547,7 @@ class PostGISRepository:
         payload = json.dumps({"lot_number_cleartext": lot_number, "owner_name_cleartext": owner_name}).encode()
         ciphertext = base64.b64encode(nonce + AESGCM(key).encrypt(nonce, payload, aad)).decode()
         blind_index = hmac.new(key, lot_number.encode(), hashlib.sha256).hexdigest()
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             conn.execute("SET LOCAL synchronous_commit = on")
             self._set_tx_context(conn, tenant_id)
             inserted = conn.execute(
@@ -571,7 +601,7 @@ class PostGISRepository:
     ) -> dict[str, Any]:
         if self.admin_dsn is None:
             raise RuntimeError("GIS_PLATFORM_DATABASE_URL is required for tenant registration")
-        with psycopg.connect(self.admin_dsn) as conn:
+        with connect_postgres(self.admin_dsn, managed_identity_client_id=self._admin_managed_identity_client_id) as conn:
             conn.execute(
                 """
                 INSERT INTO gis_core.tenant_catalog (tenant_id, display_name, isolation_mode, fabric_mirror_enabled)
@@ -607,7 +637,7 @@ class PostGISRepository:
     ) -> dict[str, Any]:
         from api.domain.valuation import evaluate_valuation_records
 
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             site = conn.execute(
                 """
@@ -663,7 +693,7 @@ class PostGISRepository:
             raise ValueError("INVALID_CATCHMENT_PARAMETERS")
         if geometry_mode not in {"network", "euclidean"} or site_a_id == site_b_id:
             raise ValueError("INVALID_CATCHMENT_PARAMETERS")
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             if release_id is None or (geometry_mode == "network" and road_release_id is None):
                 pointers = dict(conn.execute(
@@ -741,7 +771,7 @@ class PostGISRepository:
         }, idempotency_key))
 
     def run_is_entitled(self, tenant_id: str, run: dict[str, Any], purpose: str) -> bool:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             row = conn.execute(
                 """
@@ -760,7 +790,7 @@ class PostGISRepository:
         if layer not in layers or not 0 <= z <= 22 or not (0 <= x < 2**z and 0 <= y < 2**z):
             raise ValueError("INVALID_TILE_PARAMETERS")
         table, identifier = layers[layer]
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             row = conn.execute(
                 sql.SQL("""
@@ -842,7 +872,7 @@ class PostGISRepository:
     ) -> dict[str, Any]:
         if actor_role not in {"LICENSED_APPRAISER", "PRIVACY_OFFICER"} or len(access_reason.strip()) < 5:
             raise PermissionError("PII_DECRYPT_FORBIDDEN")
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id, actor_id, actor_role)
             key_id, ciphertext, shredded, request_audit_id = self._lock_pii(conn, tenant_id, parcel_pseudo_id)
             if shredded:
@@ -867,7 +897,7 @@ class PostGISRepository:
     ) -> dict[str, Any]:
         if actor_role != "PRIVACY_OFFICER" or len(reason.strip()) < 5:
             raise PermissionError("PII_SHRED_FORBIDDEN")
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
+        with self._connect(autocommit=True) as conn:
             conn.execute("SET synchronous_commit = on")
             with conn.transaction():
                 self._set_tx_context(conn, tenant_id, actor_id, actor_role)
@@ -922,7 +952,7 @@ class PostGISRepository:
         }
 
     def get_audit_logs(self, tenant_id: str) -> dict[str, Any]:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             rev_rows = conn.execute(
                 """
@@ -1000,7 +1030,7 @@ class PostGISRepository:
         grid_deg: float = 0.01,
         min_k: int = 10,
     ) -> list[dict[str, Any]]:
-        with psycopg.connect(self.dsn) as conn:
+        with self._connect() as conn:
             self._set_tx_context(conn, tenant_id)
             rows = conn.execute(
                 """

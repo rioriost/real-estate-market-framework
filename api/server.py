@@ -49,9 +49,16 @@ def get_postgis_repository() -> PostgisRepository | None:
     if demo_enabled():
         return None
     dsn = (os.environ.get("DATABASE_URL") or os.environ.get("GIS_DATABASE_URL") or "").strip()
+    client_id = os.environ.get("GIS_POSTGRES_MANAGED_IDENTITY_CLIENT_ID")
+    admin_client_id = os.environ.get("GIS_PLATFORM_POSTGRES_MANAGED_IDENTITY_CLIENT_ID")
     if not dsn:
+        if client_id is not None or admin_client_id is not None:
+            raise ValueError("DATABASE_URL or GIS_DATABASE_URL is required with PostgreSQL managed identity")
         return None
-    return PostgisRepository(dsn=dsn, admin_dsn=os.environ.get("GIS_PLATFORM_DATABASE_URL"))
+    return PostgisRepository(
+        dsn=dsn, admin_dsn=os.environ.get("GIS_PLATFORM_DATABASE_URL"),
+        managed_identity_client_id=client_id, admin_managed_identity_client_id=admin_client_id,
+    )
 
 
 class GisApiHandler(BaseHTTPRequestHandler):
@@ -690,11 +697,15 @@ class GisApiHandler(BaseHTTPRequestHandler):
 
 
 def create_api_server(host: str = "127.0.0.1", port: int = 8080) -> HTTPServer:
+    get_postgis_repository()
     return ThreadingHTTPServer((host, port), GisApiHandler)
 
 
 def run_server(port: int | None = None) -> None:
-    repository = get_postgis_repository()
+    try:
+        repository = get_postgis_repository()
+    except ValueError as exc:
+        raise SystemExit(f"Invalid PostGIS configuration: {exc}") from None
     if not demo_enabled() and repository is None:
         raise SystemExit("Set DATABASE_URL for PostGIS or explicitly enable demo mode")
     try:
