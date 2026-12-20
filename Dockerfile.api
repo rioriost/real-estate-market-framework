@@ -1,11 +1,29 @@
-FROM python:3.12-alpine3.25
+FROM python:3.12-alpine3.25 AS runtime-base
+
+RUN apk upgrade --no-cache \
+    && apk add --no-cache libpq
+
+FROM runtime-base AS psycopg-build
+
+# Build the locked driver without the binary wheel's private libpq and OpenSSL.
+RUN apk add --no-cache build-base libpq-dev \
+    && printf '%s\n' 'psycopg-c==3.2.13 --hash=sha256:3f8d69a563f198198aaf3333e3830c68368a4e45cd60faeabca9949f958f6480' > /tmp/psycopg-source.txt \
+    && python3 -m pip wheel --no-cache-dir --no-deps --no-binary=psycopg-c \
+        --require-hashes --wheel-dir /wheels -r /tmp/psycopg-source.txt
+
+FROM runtime-base
 
 WORKDIR /app
 COPY LICENSE pyproject.toml requirements-lock.txt ./
-RUN apk upgrade --no-cache \
-    && python3 -m pip install --no-cache-dir --only-binary=:all: -r requirements-lock.txt \
+ENV PSYCOPG_IMPL=c
+RUN --mount=type=bind,from=psycopg-build,source=/wheels,target=/wheels \
+    grep -Fxq 'psycopg==3.2.13' requirements-lock.txt \
+    && grep -Fxq 'psycopg-binary==3.2.13' requirements-lock.txt \
+    && sed '/^psycopg-binary==/d' requirements-lock.txt > /tmp/runtime-requirements.txt \
+    && python3 -m pip install --no-cache-dir --only-binary=:all: -r /tmp/runtime-requirements.txt /wheels/psycopg_c-*.whl \
+    && python3 -c 'from importlib.util import find_spec; from psycopg import pq; assert pq.__impl__ == "c" and pq.__build_version__ == pq.version() and find_spec("psycopg_binary") is None' \
     && python3 -m pip uninstall --yes pip \
-    && rm -r /usr/local/lib/python3.12/ensurepip
+    && rm -r /usr/local/lib/python3.12/ensurepip /tmp/runtime-requirements.txt
 
 COPY contracts ./contracts
 COPY fixtures ./fixtures

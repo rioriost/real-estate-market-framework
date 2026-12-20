@@ -13,7 +13,7 @@ dependencies = [
   "azure-confidentialledger==1.1.1",
   "azure-identity==1.27.1",
   "azure-keyvault-keys==4.12.0",
-  "psycopg[binary]==3.2.6",
+  "psycopg[binary]==3.2.13",
   "cryptography==51.0.1",
   "shapely==2.1.2",
   "pyproj==3.7.1",
