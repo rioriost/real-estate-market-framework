@@ -1,27 +1,36 @@
 FROM python:3.12-alpine3.25 AS runtime-base
 
 RUN apk upgrade --no-cache \
-    && apk add --no-cache libpq
+    && apk add --no-cache libpq proj
 
-FROM runtime-base AS psycopg-build
+FROM runtime-base AS native-build
 
-# Build the locked driver without the binary wheel's private libpq and OpenSSL.
-RUN apk add --no-cache build-base libpq-dev \
-    && printf '%s\n' 'psycopg-c==3.2.13 --hash=sha256:3f8d69a563f198198aaf3333e3830c68368a4e45cd60faeabca9949f958f6480' > /tmp/psycopg-source.txt \
-    && python3 -m pip wheel --no-cache-dir --no-deps --no-binary=psycopg-c \
-        --require-hashes --wheel-dir /wheels -r /tmp/psycopg-source.txt
+# Link to the distro libraries instead of distributing the wheels' private copies.
+RUN apk add --no-cache build-base libpq-dev pkgconf proj-dev \
+    && printf '%s\n' \
+        'psycopg-c==3.2.13 --hash=sha256:3f8d69a563f198198aaf3333e3830c68368a4e45cd60faeabca9949f958f6480' \
+        'pyproj==3.7.1 --hash=sha256:60d72facd7b6b79853f19744779abcd3f804c4e0d4fa8815469db20c9f640a47' \
+        > /tmp/native-sources.txt \
+    && PROJ_DIR=/usr PROJ_VERSION="$(pkg-config --modversion proj)" \
+        python3 -m pip wheel --no-cache-dir --no-deps --no-binary=psycopg-c,pyproj \
+        --require-hashes --wheel-dir /wheels -r /tmp/native-sources.txt
 
 FROM runtime-base
 
 WORKDIR /app
 COPY LICENSE pyproject.toml requirements-lock.txt ./
-ENV PSYCOPG_IMPL=c
-RUN --mount=type=bind,from=psycopg-build,source=/wheels,target=/wheels \
+ENV PSYCOPG_IMPL=c \
+    PROJ_DATA=/usr/share/proj \
+    PROJ_NETWORK=OFF
+RUN --mount=type=bind,from=native-build,source=/wheels,target=/wheels \
     grep -Fxq 'psycopg==3.2.13' requirements-lock.txt \
     && grep -Fxq 'psycopg-binary==3.2.13' requirements-lock.txt \
-    && sed '/^psycopg-binary==/d' requirements-lock.txt > /tmp/runtime-requirements.txt \
-    && python3 -m pip install --no-cache-dir --only-binary=:all: -r /tmp/runtime-requirements.txt /wheels/psycopg_c-*.whl \
+    && grep -Fxq 'pyproj==3.7.1' requirements-lock.txt \
+    && sed -e '/^psycopg-binary==/d' -e '/^pyproj==/d' requirements-lock.txt > /tmp/runtime-requirements.txt \
+    && python3 -m pip install --no-cache-dir --only-binary=:all: \
+        -r /tmp/runtime-requirements.txt /wheels/psycopg_c-*.whl /wheels/pyproj-*.whl \
     && python3 -c 'from importlib.util import find_spec; from psycopg import pq; assert pq.__impl__ == "c" and pq.__build_version__ == pq.version() and find_spec("psycopg_binary") is None' \
+    && python3 -c 'import pyproj; assert pyproj.__proj_compiled_version__ == pyproj.proj_version_str and pyproj.datadir.get_data_dir() == "/usr/share/proj" and not pyproj.network.is_network_enabled(); pyproj.CRS.from_epsg(6677)' \
     && python3 -m pip uninstall --yes pip \
     && rm -r /usr/local/lib/python3.12/ensurepip /tmp/runtime-requirements.txt
 
