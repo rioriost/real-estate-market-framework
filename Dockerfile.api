@@ -1,8 +1,9 @@
-FROM python:3.12-slim
+FROM python:3.12-alpine3.25
 
 WORKDIR /app
 COPY pyproject.toml requirements-lock.txt ./
-RUN pip install --no-cache-dir -r requirements-lock.txt
+RUN apk upgrade --no-cache \
+    && pip install --no-cache-dir --only-binary=:all: -r requirements-lock.txt
 
 COPY contracts ./contracts
 COPY fixtures ./fixtures
@@ -12,7 +13,9 @@ COPY jobs ./jobs
 COPY routing ./routing
 COPY migration ./migration
 
-RUN useradd --create-home --uid 10001 gisuser && chown -R gisuser:gisuser /app
+RUN addgroup -g 10001 gisuser \
+    && adduser -D -u 10001 -G gisuser gisuser \
+    && chown -R gisuser:gisuser /app
 USER gisuser
 
 ENV PORT=8000
