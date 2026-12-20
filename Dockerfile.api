@@ -3,7 +3,9 @@ FROM python:3.12-alpine3.25
 WORKDIR /app
 COPY pyproject.toml requirements-lock.txt ./
 RUN apk upgrade --no-cache \
-    && pip install --no-cache-dir --only-binary=:all: -r requirements-lock.txt
+    && python3 -m pip install --no-cache-dir --only-binary=:all: -r requirements-lock.txt \
+    && python3 -m pip uninstall --yes pip \
+    && rm -r /usr/local/lib/python3.12/ensurepip
 
 COPY contracts ./contracts
 COPY fixtures ./fixtures
