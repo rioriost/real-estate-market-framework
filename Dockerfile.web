@@ -8,8 +8,10 @@ RUN apk upgrade --no-cache \
 
 # The BFF uses Node built-ins only; do not ship npm or its dependency tree.
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/docker-entrypoint.sh /usr/local/bin/
+COPY --from=node-runtime /usr/local/LICENSE /usr/share/licenses/node/LICENSE
 
 WORKDIR /app
+COPY LICENSE ./
 COPY contracts ./contracts
 COPY fixtures ./fixtures
 COPY docs ./docs

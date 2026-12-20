@@ -4,14 +4,17 @@ targetScope = 'resourceGroup'
 @description('Name of the existing Japan East virtual network in this resource group.')
 param vnetName string
 
-@description('Name of the existing Azure Container Registry in this resource group.')
-param registryName string
+@description('Pull from public Docker Hub repositories without Azure Container Registry or registry credentials.')
+param useDockerHub bool = false
+
+@description('Name of the existing Azure Container Registry in this resource group. Required unless useDockerHub is true.')
+param registryName string = ''
 
 @description('Name of the existing Log Analytics workspace in this resource group.')
 param logAnalyticsWorkspaceName string
 
-@description('Name of the existing user-assigned identity authorized to pull from the registry.')
-param registryPullIdentityName string
+@description('Name of the existing user-assigned ACR pull identity. Required unless useDockerHub is true.')
+param registryPullIdentityName string = ''
 
 @description('Name of the existing, dedicated API PostgreSQL user-assigned identity.')
 param apiDatabaseIdentityName string
@@ -24,7 +27,7 @@ param postgresServerName string
 @maxLength(17)
 param nameSuffix string
 
-@description('Repository path of the API image in the registry, without a registry host, tag or digest.')
+@description('Repository path of the API image without a host, tag or digest. Use namespace/name for Docker Hub.')
 @minLength(1)
 param apiImageRepository string
 
@@ -33,7 +36,7 @@ param apiImageRepository string
 @maxLength(71)
 param apiImageDigest string
 
-@description('Repository path of the BFF image in the registry, without a registry host, tag or digest.')
+@description('Repository path of the BFF image without a host, tag or digest. Use namespace/name for Docker Hub.')
 @minLength(1)
 param bffImageRepository string
 
@@ -93,7 +96,7 @@ resource dbSubnet 'Microsoft.Network/virtualNetworks/subnets@2023-09-01' existin
   name: 'snet-horizondb'
 }
 
-resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
+resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = if (!useDockerHub) {
   name: registryName
 }
 
@@ -101,7 +104,7 @@ resource logWorkspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' exis
   name: logAnalyticsWorkspaceName
 }
 
-resource pullIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+resource pullIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = if (!useDockerHub) {
   name: registryPullIdentityName
 }
 
@@ -210,16 +213,21 @@ resource migrationIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@202
   location: location
 }
 
-var registryHost = registry.properties.loginServer
-var registryCredentials = [
+var registryHost = useDockerHub ? 'docker.io' : registry!.properties.loginServer
+var registryCredentials = useDockerHub ? [] : [
   {
     server: registryHost
-    identity: pullIdentity.id
+    identity: pullIdentity!.id
   }
 ]
-var pullOnlyIdentity = {
-  identity: pullIdentity.id
-  lifecycle: 'None'
+var pullIdentitySettings = useDockerHub ? [] : [
+  {
+    identity: pullIdentity!.id
+    lifecycle: 'None'
+  }
+]
+var pullIdentities = useDockerHub ? {} : {
+  '${pullIdentity!.id}': {}
 }
 var apiImage = '${registryHost}/${apiImageRepository}@${apiImageDigest}'
 var bffImage = '${registryHost}/${bffImageRepository}@${bffImageDigest}'
@@ -231,10 +239,9 @@ resource migrationJob 'Microsoft.App/jobs@2025-01-01' = {
   location: location
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: {
-      '${pullIdentity.id}': {}
+    userAssignedIdentities: union(pullIdentities, {
       '${migrationIdentity.id}': {}
-    }
+    })
   }
   properties: {
     environmentId: acaEnvironment.id
@@ -248,9 +255,7 @@ resource migrationJob 'Microsoft.App/jobs@2025-01-01' = {
         replicaCompletionCount: 1
       }
       registries: registryCredentials
-      identitySettings: [
-        pullOnlyIdentity
-      ]
+      identitySettings: pullIdentitySettings
     }
     template: {
       containers: [
@@ -306,10 +311,9 @@ resource apiApp 'Microsoft.App/containerApps@2025-01-01' = if (deployApps) {
   location: location
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: {
-      '${pullIdentity.id}': {}
+    userAssignedIdentities: union(pullIdentities, {
       '${apiDbIdentity.id}': {}
-    }
+    })
   }
   properties: {
     environmentId: acaEnvironment.id
@@ -323,9 +327,7 @@ resource apiApp 'Microsoft.App/containerApps@2025-01-01' = if (deployApps) {
         allowInsecure: false
       }
       registries: registryCredentials
-      identitySettings: [
-        pullOnlyIdentity
-      ]
+      identitySettings: pullIdentitySettings
       secrets: [
         {
           name: 'jwt-public-key'
@@ -400,11 +402,11 @@ resource apiApp 'Microsoft.App/containerApps@2025-01-01' = if (deployApps) {
 resource bffApp 'Microsoft.App/containerApps@2025-01-01' = if (deployApps) {
   name: 'ca-gis-acc-bff-${nameSuffix}'
   location: location
-  identity: {
+  identity: useDockerHub ? {
+    type: 'None'
+  } : {
     type: 'UserAssigned'
-    userAssignedIdentities: {
-      '${pullIdentity.id}': {}
-    }
+    userAssignedIdentities: pullIdentities
   }
   properties: {
     environmentId: acaEnvironment.id
@@ -418,9 +420,7 @@ resource bffApp 'Microsoft.App/containerApps@2025-01-01' = if (deployApps) {
         allowInsecure: false
       }
       registries: registryCredentials
-      identitySettings: [
-        pullOnlyIdentity
-      ]
+      identitySettings: pullIdentitySettings
     }
     template: {
       containers: [

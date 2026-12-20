@@ -1,7 +1,7 @@
 FROM python:3.12-alpine3.25
 
 WORKDIR /app
-COPY pyproject.toml requirements-lock.txt ./
+COPY LICENSE pyproject.toml requirements-lock.txt ./
 RUN apk upgrade --no-cache \
     && python3 -m pip install --no-cache-dir --only-binary=:all: -r requirements-lock.txt \
     && python3 -m pip uninstall --yes pip \

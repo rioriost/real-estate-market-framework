@@ -663,6 +663,68 @@ def validate_acceptance_subnet_arm_ast(arm_template: dict[str, Any]) -> None:
     )
 
 
+def validate_acceptance_image_pull_arm_ast(arm_template: dict[str, Any]) -> None:
+    mode = "parameters('useDockerHub')"
+    pull_id = "resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', parameters('registryPullIdentityName'))"
+    acr = "reference(resourceId('Microsoft.ContainerRegistry/registries', parameters('registryName')), '2023-07-01').loginServer"
+    host = f"if({mode}, 'docker.io', {acr})"
+    variables = arm_template["variables"]
+    _require_arm(
+        arm_template["parameters"]["useDockerHub"].get("defaultValue") is False,
+        "private acceptance must preserve the existing ACR default",
+    )
+    _require_arm(
+        _arm_args(variables.get("pullIdentities"), "if")
+        == [mode, "createObject()", f"createObject(format('{{0}}', {pull_id}), createObject())"]
+        and _arm_args(variables.get("pullIdentitySettings"), "if")
+        == [mode, "createArray()", f"createArray(createObject('identity', {pull_id}, 'lifecycle', 'None'))"],
+        "private acceptance must not attach ACR pull identities in Docker Hub mode",
+    )
+    workloads = {
+        container["name"]: (resource, container)
+        for resource in _iter_arm_resources(arm_template)
+        if resource.get("type") in {"Microsoft.App/jobs", "Microsoft.App/containerApps"}
+        for container in resource["properties"]["template"]["containers"]
+    }
+    _require_arm(set(workloads) == {"migrate", "api", "bff"}, "expected all three acceptance workloads")
+    for name, (resource, container) in workloads.items():
+        prefix = "bff" if name == "bff" else "api"
+        _require_arm(
+            _arm_args(container.get("image"), "format")
+            == ["'{0}/{1}@{2}'", host, f"parameters('{prefix}ImageRepository')", f"parameters('{prefix}ImageDigest')"],
+            f"{name} must pull a digest-pinned image from the selected registry",
+        )
+        config = resource["properties"]["configuration"]
+        _require_arm(
+            _arm_args(config.get("registries"), "if")
+            == [mode, "createArray()", f"createArray(createObject('server', {host}, 'identity', {pull_id}))"]
+            and config.get("identitySettings") == "[variables('pullIdentitySettings')]",
+            f"{name} must omit registry credentials and registry identity settings in Docker Hub mode",
+        )
+        if name == "bff":
+            _require_arm(
+                _arm_args(resource.get("identity"), "if")
+                == [mode, "createObject('type', 'None')",
+                    "createObject('type', 'UserAssigned', 'userAssignedIdentities', variables('pullIdentities'))"],
+                "BFF must not have a managed identity in Docker Hub mode",
+            )
+        else:
+            role = resource["identity"]
+            identities = _arm_args(role["userAssignedIdentities"], "union")
+            workload_identity = (
+                "format('id-gis-acc-migrate-{0}', parameters('nameSuffix'))" if name == "migrate"
+                else "parameters('apiDatabaseIdentityName')"
+            )
+            _require_arm(
+                role["type"] == "UserAssigned"
+                and identities == [
+                    "variables('pullIdentities')",
+                    f"createObject(format('{{0}}', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', {workload_identity})), createObject())",
+                ],
+                f"{name} must retain its dedicated database identity in both registry modes",
+            )
+
+
 def _strip_sql_comments(sql_text: str) -> str:
     no_block = re.sub(r"/\*.*?\*/", "", sql_text, flags=re.DOTALL)
     return re.sub(r"--[^\n]*", "", no_block)
@@ -701,6 +763,7 @@ def validate_all(infra_dir: Path = INFRA_DIR) -> dict[str, Any]:
     validate_module_arm_ast(stamp_arm, "deployment-stamp.bicep")
     validate_module_arm_ast(rls_arm, "shared-rls-cluster.bicep")
     validate_acceptance_subnet_arm_ast(acceptance_arm)
+    validate_acceptance_image_pull_arm_ast(acceptance_arm)
     validate_sql_governance(fabric_sql, ai_sql)
 
     return {
@@ -714,7 +777,7 @@ def main() -> None:
     summary = validate_all(INFRA_DIR)
     print(
         f"INFRA AST VALIDATION PASSED (bicep {summary['bicep_version']}, hash {summary['main_template_hash']}): "
-        "Deployment stamps, stamp API runtime isolation, acceptance subnet reuse, database output contracts, "
+        "Deployment stamps, stamp API runtime isolation, acceptance subnet reuse and image pull, database output contracts, "
         "Fabric intent and SQL governance verified."
     )
 

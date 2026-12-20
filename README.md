@@ -88,6 +88,10 @@ Bicep はパスワードなしの DSN、専用 ID のクライアント ID、JWT
 
 既存環境へ再適用するときは、`snet-aca` の `Microsoft.App/environments` 委任を確認し、`reuseAcaSubnet=true` を指定します。テンプレートはサブネットを参照するだけで、既存の NSG 関連付けを変更しません。
 
+ACR を持たない検証環境では `useDockerHub=true` を指定できます。Docker Hub の公開リポジトリ名を `namespace/name` 形式で `apiImageRepository`／`bffImageRepository` に指定し、公開後に照合した `linux/amd64` のマニフェストダイジェストを `apiImageDigest`／`bffImageDigest` に指定します。`registryName` と `registryPullIdentityName` は不要です。API と移行ジョブの DB 用マネージド ID は維持します。公開レジストリへの接続とプル制限を対象ネットワークで確認してください。既存の ACR の監査結果や対象環境の他の Azure Policy はこの設定では変わりません。
+
+公開する場合は CI に合格したコミットから、`Dockerfile.api` と `Dockerfile.web` を `linux/amd64` でビルドします。両イメージは `/app/LICENSE` に本プロジェクトの MIT 表示を含み、BFF は同梱する Node.js のライセンスも保持します。依存物の再配布条件と秘密情報スキャンを確認した後、権限のある Docker Hub 名前空間の公開リポジトリへコミット SHA タグで push します。タグから解決されるマニフェストとプラットフォームを匿名で照合し、デプロイにはタグではなく上記のダイジェストを使用します。Docker Hub の構成は `azd` の本番経路や Defender のリリース条件を変更しません。
+
 承認済みの対象にデプロイした後、BFF の HTTPS オリジンと、テスト用テナントですでに保存済みの合成評価ラン ID を指定して、読み取り専用の受入チェックを実行できます。対象オリジンを確認し、発行元から取得した、そのランの参照権限だけを持つ短命の JWT を入力してください。トークンは非表示のプロンプト（非対話時は標準入力）で受け取り、結果 JSON には含めません。
 
 ```bash

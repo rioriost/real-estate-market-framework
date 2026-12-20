@@ -192,12 +192,35 @@ def test_infra_ast_validator_positive_and_negative_cases() -> None:
         validate_infra.validate_sql_governance(commented_out_fabric, valid_ai)
 
 
-def test_private_acceptance_rejects_unconditional_subnet_redeployment() -> None:
-    arm = validate_infra.compile_bicep_to_arm(REPO_ROOT / "infra" / "acceptance-private.bicep")
+@pytest.fixture(scope="module")
+def compiled_private_acceptance() -> dict[str, Any]:
+    return validate_infra.compile_bicep_to_arm(REPO_ROOT / "infra" / "acceptance-private.bicep")
+
+
+def test_private_acceptance_rejects_unconditional_subnet_redeployment(compiled_private_acceptance: dict[str, Any]) -> None:
+    arm = deepcopy(compiled_private_acceptance)
     subnet = next(resource for resource in arm["resources"] if resource["type"] == "Microsoft.Network/virtualNetworks/subnets")
     del subnet["condition"]
     with pytest.raises(ValueError, match="must not deploy a subnet when reuseAcaSubnet is true"):
         validate_infra.validate_acceptance_subnet_arm_ast(arm)
+
+
+def test_private_acceptance_rejects_registry_credentials_in_docker_hub_mode(compiled_private_acceptance: dict[str, Any]) -> None:
+    arm = deepcopy(compiled_private_acceptance)
+    migration = next(resource for resource in arm["resources"] if resource["type"] == "Microsoft.App/jobs")
+    config = migration["properties"]["configuration"]
+    config["registries"] = config["registries"].replace("createArray(),", "createArray(createObject('server', 'example.azurecr.io')),", 1)
+    with pytest.raises(ValueError, match="migrate must omit registry credentials"):
+        validate_infra.validate_acceptance_image_pull_arm_ast(arm)
+
+
+def test_private_acceptance_rejects_tag_based_public_image(compiled_private_acceptance: dict[str, Any]) -> None:
+    arm = deepcopy(compiled_private_acceptance)
+    api = next(resource for resource in arm["resources"] if resource["name"].startswith("[format('ca-gis-acc-api-"))
+    container = api["properties"]["template"]["containers"][0]
+    container["image"] = container["image"].replace("{0}/{1}@{2}", "{0}/{1}:{2}", 1)
+    with pytest.raises(ValueError, match="api must pull a digest-pinned image"):
+        validate_infra.validate_acceptance_image_pull_arm_ast(arm)
 
 
 @pytest.fixture(scope="module")
