@@ -4,7 +4,9 @@
 [![Lean 4](https://img.shields.io/badge/Lean%204-v4.15.0%20Verified%20(20%20Theorems%2C%200%20sorry)-0f4c5c.svg)](formal/)
 [![Multi-Tenant Isolation](https://img.shields.io/badge/Isolation-Deployment%20Stamps%20(Default)%20%7C%20Shared%20RLS-b45309.svg)](infra/)
 
-**Azure HorizonDB (PostgreSQL 17 + PostGIS 3.7 + `pg_diskann`)** を中核に据えた、**不動産評価（取引事例比較・二時間軸管理・鑑定審査）** および **商圏分析（道路網到達圏・河川/橋梁トポロジ・面積比例メッシュ人口按分）** のためのリファレンス実装フレームワークです。
+**PostgreSQL 17 と PostGIS** を中核に据えた、**不動産評価（取引事例比較・二時間軸管理・鑑定審査）** および **商圏分析（道路網到達圏・河川/橋梁トポロジ・面積比例メッシュ人口按分）** のためのリファレンス実装フレームワークです。
+
+DB 移行に必要な拡張は `postgis` と `pgcrypto` です。`pg_diskann` は必須ではありません。Azure Database for PostgreSQL Flexible Server では、[PostgreSQL 17 の対応拡張とバージョン](https://learn.microsoft.com/azure/postgresql/extensions/concepts-extensions-by-engine)を確認し、使用するインスタンスの PostGIS バージョンは `postgis_lib_version()` で確認してください。移行ログインに拡張の作成権限がない場合は、許可リストに追加したうえで管理者が先に対象 DB に作成します。
 
 ---
 
@@ -20,7 +22,7 @@
 | **① 認証・職務分掌・PII** | 本番は署名検証済み RS256 JWT 必須。審査者と起案者の分離、役割とテナントを検証。PII は AES-256-GCM で暗号化し、区画ごとの鍵を Azure Key Vault でラップして DB の外に保持。監査は PostgreSQL に保存し、別ワーカーが Confidential Ledger にコミットメントだけを記録できます。 | `api/security/`, `db/migrations/006_release_safety.sql`, `db/migrations/009_audit_ledger_outbox.sql` |
 | **② テナント分離** | 非所有者の DB ロール、`FORCE ROW LEVEL SECURITY`、版・地域・ズーム・出力の利用権限。管理 API はカタログ登録のみ行い、Bicep 資源はデプロイしません。 | `db/migrations/`, `infra/main.bicep` |
 | **③ 取込・公開** | `PostGISDatasetStaging` は道路・人口メッシュをトランザクションで検証して保存し、テナント別の現行版を切り替えます。以前の版への一段階ロールバックが可能。利用権限は版ごとに別途付与します。 | `jobs/ingest_and_worker.py`, `db/migrations/007_gis_runtime.sql` |
-| **④ モデルと実機の検証** | Lean 4 の20定理、公式 TLC の有限モデル（7,980個の異なる状態、3不変条件）、Lean 4 × Python × SQLite の10,000シード比較。PostGIS は別に非所有者の DB ロールによる API・SQL 固定ケースで検証し、モデル比較のレーンには含めません。 | `formal/`, `tests/diff-harness/`, `tests/integration/`, `db/tests/` |
+| **④ モデルと実機の検証** | Lean 4 の20のモデル定理と、出荷する Python・SQL に結び付いた精緻化の証明。査定実装と Lean の10,000件照合、TLC の有限モデル検査、Lean 4 × Python × SQLite の10,000シード比較は別に実施します。Lean の対象となる振る舞いについて、仕様と実装の両方が100%になるまでリリース検証は通過しません。 | `formal/`, `tests/diff-harness/`, `tests/integration/`, `db/tests/` |
 | **⑤ Fabric 公開制限** | 承認済みの集計スナップショットだけを公開します。固定グリッドの各グループで、異なる区画が10件以上ある場合のみ件数・平均価格を保存します。OneLake 接続は未検証で、旧設定で複製済みの生データは別途削除確認が必要です。 | `infra/fabric/onelake-mirroring-rls.sql`, `db/migrations/008_fabric_snapshot_materialization.sql` |
 | **⑥ GIS 実行・移行** | 評価はテナントの対象地、商圏は実データの道路とメッシュを使用します。商圏の結果は既知人口のみで、東京向け EPSG:6677 と道路から50 mのバッファを使用します。Oracle 取込は SRID や WKT が欠落・不正な地物を隔離します。 | `api/domain/`, `api/repositories/postgis_repo.py`, `migration/oracle/` |
 
@@ -50,13 +52,77 @@ DEMO_MODE=true .venv/bin/python -m api.server 8080
 
 PostGIS API は [GIS](contracts/openapi-gis-v1.yaml)・[管理](contracts/openapi-cp-v1.yaml)契約に従います。組み込み UI はデモ用です。本番起動には `APP_ENV=production`、`DATABASE_URL`（テーブル非所有者で `gis_app_role` を継承する専用ログイン）、`GIS_JWT_ISSUER`、`GIS_JWT_AUDIENCE`、`GIS_JWT_RS256_PUBLIC_KEY`（PEM）が必要です。BFF を使用する際は `GIS_API_UPSTREAM_URL` に起動済み API を指定します。登録・ステージングには別途 `gis_platform_admin_role` の専用ログインを用意し、登録 API にだけ `GIS_PLATFORM_DATABASE_URL` を渡します。
 
-**本番リリースは保留。** 既存環境の更新前に旧 API と生データのミラーを停止してください。旧 DB 内鍵が残る場合、移行 `006` は停止します。旧バックアップの破棄と信頼できる原本からの再取込、実 Azure Key Vault／Ledger／Fabric の検証はリリース前に別途必要です。
+#### Azure PostgreSQL のパスワードレス接続
+
+Azure Database for PostgreSQL Flexible Server では、[Microsoft Entra 認証](https://learn.microsoft.com/azure/postgresql/security/security-connect-with-managed-identity)を有効にし、用途ごとに別のユーザー割り当てマネージド ID を使用します。[Entra 管理者が `postgres` DB で `pgaadauth_create_principal_with_oid`](https://learn.microsoft.com/azure/postgresql/security/security-manage-entra-users#create-a-role-by-using-the-microsoft-entra-id-object-identifier) を実行し、サービスプリンシパルの **オブジェクト ID** を非管理者ログインに紐付けます。移行済みの対象 DB では、そのログインに表の対応するロールだけを付与します。テーブルを所有させず、`BYPASSRLS` や管理者権限も付与しません。
+
+| 用途 | DSN | マネージド ID の **クライアント ID** | DB ロール |
+| --- | --- | --- | --- |
+| API 実行 | `DATABASE_URL` | `GIS_POSTGRES_MANAGED_IDENTITY_CLIENT_ID` | `gis_app_role` |
+| テナント登録（有効にする場合のみ） | `GIS_PLATFORM_DATABASE_URL` | `GIS_PLATFORM_POSTGRES_MANAGED_IDENTITY_CLIENT_ID` | `gis_platform_admin_role` |
+| Ledger ワーカー | `GIS_LEDGER_DATABASE_URL` | `GIS_LEDGER_POSTGRES_MANAGED_IDENTITY_CLIENT_ID` | `gis_ledger_worker_role` |
+
+DSN は `host=<server>.postgres.database.azure.com port=5432 dbname=<database> user=<mapped-role> sslmode=verify-full sslrootcert=/etc/ssl/certs/ca-certificates.crt` のように指定し、パスワードやトークンを含めません。標準 API イメージでは、同梱の libpq が `sslrootcert=system` で Azure PostgreSQL の証明書を検証できないため、上記の OS の CA バンドルを明示します。別のイメージでは実際の CA ファイルに合わせてください。`PGPASSWORD`、`PGPASSFILE`、`PGSERVICE`、`PGSERVICEFILE`、`PGHOSTADDR` は設定しません。接続時に選択した ID で PostgreSQL 用トークンを取得し、取得に失敗してもパスワード認証に切り替えません。この設定は DB 接続専用であり、API の受信 JWT 設定や Ledger サービス用 `GIS_LEDGER_MANAGED_IDENTITY_CLIENT_ID` を置き換えません。
+
+#### Azure Container Apps のスタンプ構成
+
+`DEPLOYMENT_STAMP` の既存 PostgreSQL へ接続する場合は、対象の `azd` 環境に次の8項目を設定します。DB を移行済みにし、上記の手順で API 専用 ID を DB ログインに紐付けてから使用します。
+
+| `azd` 環境変数 | 値 |
+| --- | --- |
+| `GIS_STAMP_POSTGRES_SERVER_NAME` | サーバーの短い名前（`.postgres.database.azure.com` は付けない） |
+| `GIS_STAMP_POSTGRES_DATABASE` / `GIS_STAMP_POSTGRES_USER` | DB 名と紐付けた PostgreSQL ログイン名（エンコード不要） |
+| `GIS_STAMP_POSTGRES_IDENTITY_RESOURCE_GROUP` / `GIS_STAMP_POSTGRES_IDENTITY_NAME` | 同一サブスクリプションにある既存の API 専用ユーザー割り当て ID のリソースグループ名と ID 名（Web／ACR 用の ID は不可） |
+| `GIS_JWT_ISSUER` / `GIS_JWT_AUDIENCE` | API 用署名済みトークンの `iss` と `aud` |
+| `GIS_JWT_RS256_PUBLIC_KEY_BASE64` | RSA 公開 PEM を `base64 < public-key.pem \| tr -d '\r\n'` で変換した値。秘密鍵は不要 |
+
+Bicep はパスワードなしの DSN、専用 ID のクライアント ID、JWT 検証設定を API にだけ渡します。全項目を未設定にすると本番接続設定は渡されません。`GIS_STAMP_API_RUNTIME_CONFIGURED=true` は構成を渡したことだけを表し、ライブ接続や API の合格を意味しません。DB ログインの準備、テナント登録・PII・Ledger・Fabric の追加構成、および `SHARED_RLS` でのアプリ起動はこの設定の対象外です。本番のイメージを切り替える前に、デプロイ対象と実環境での接続・認証確認を別途計画してください。
+
+`SHARED_RLS` の選択は共有基盤の指定であり、`FORCE ROW LEVEL SECURITY` の適用や検証を意味しません。共有モジュールは `rlsPolicyEnforcement=NOT_VERIFIED_BY_ARM` を返します。SQL 移行後、テーブル非所有者の専用 DB ログインでテナント間の拒否を確認してください。両モジュールの PostgreSQL FQDN 出力も、モジュールがサーバーを作成しない場合は空です。既存 DB の検出や接続確認には使えません。
+
+`azd provision` は [azd の既存サービス検出](https://learn.microsoft.com/azure/developer/azure-developer-cli/container-apps-workflows#configure-image-based-deployments)に従い、API と Web の既存イメージを個別に引き継ぎます。新規アプリだけがプレースホルダーで作成され、イメージの更新は `azd deploy` が行います。ARM/Bicep を直接使う場合、`stampApiExists`・`stampWebExists` の既定値 `false` は新規作成用です。既存環境ではアプリの検出結果と上表の運用設定を確認し、What-If でプレースホルダーに戻らないことを確認してください。
+
+#### Azure のプライベート受入検証
+
+[`infra/acceptance-private.bicep`](infra/acceptance-private.bicep) は、隔離された東日本の検証環境で、既存の非公開 PostgreSQL 17 に Private Link 経由で接続するための合成データ専用構成です。通常の `azd provision` には含まれません。増分デプロイの What-If を確認し、PostgreSQL が `Ready` かつパブリックアクセスが無効な状態で、まず `deployApps=false` にして VNet 接続環境と手動ジョブを作成します。PostgreSQL が停止しているとプライベートエンドポイントは作成できません。拡張の許可リストとジョブ専用の Entra 管理者を設定し、移行・シード・RLS・専用 API ロールの検証後に、再度 What-If を確認して `deployApps=true` にします。API は ACA 環境内部に限定し、BFF のみ HTTPS で公開します。イメージはダイジェストで指定し、JWT の秘密鍵は Azure に渡しません。このジョブやテンプレートは本番データに使わないでください。
+
+既存環境へ再適用するときは、`snet-aca` の `Microsoft.App/environments` 委任を確認し、`reuseAcaSubnet=true` を指定します。テンプレートはサブネットを参照するだけで、既存の NSG 関連付けを変更しません。
+
+ACR を持たない検証環境では `useDockerHub=true` を指定できます。Docker Hub の公開リポジトリ名を `namespace/name` 形式で `apiImageRepository`／`bffImageRepository` に指定し、公開後に照合した `linux/amd64` のマニフェストダイジェストを `apiImageDigest`／`bffImageDigest` に指定します。`registryName` と `registryPullIdentityName` は不要です。API と移行ジョブの DB 用マネージド ID は維持します。公開レジストリへの接続とプル制限を対象ネットワークで確認してください。既存の ACR の監査結果や対象環境の他の Azure Policy はこの設定では変わりません。
+
+公開する場合は CI に合格したコミットから、`Dockerfile.api` と `Dockerfile.web` を `linux/amd64` でビルドします。両イメージは `/app/LICENSE` に本プロジェクトの MIT 表示を含み、BFF は同梱する Node.js のライセンスも保持します。依存物の再配布条件と秘密情報スキャンを確認した後、権限のある Docker Hub 名前空間の公開リポジトリへコミット SHA タグで push します。タグから解決されるマニフェストとプラットフォームを匿名で照合し、デプロイにはタグではなく上記のダイジェストを使用します。Docker Hub の構成は `azd` の本番経路や Defender のリリース条件を変更しません。
+
+API イメージは、ロック済みの Psycopg と同じ版の C 拡張を SHA-256 で照合したソースからビルドし、Alpine の `libpq` に動的リンクします。CI 用の Python ロックにある `psycopg-binary` はイメージへ入らず、その wheel が同梱する別の OpenSSL も配布されません。
+
+PyProj もロックと同じ版の検証済みソースからビルドし、Alpine の PROJ に動的リンクします。座標変換は既定でネットワークを使わず、システムの `/usr/share/proj` にある座標参照系データを使用します。
+
+API イメージには `pyproject.toml` の実行時依存とその推移依存だけを `requirements-lock.txt` の版で収録します。テスト・静的解析用の依存はイメージに含めません。JSON Schema の依存である `rpds-py` もハッシュを照合したソースからビルドし、wheel 独自の GCC ランタイムは同梱しません。
+
+承認済みの対象にデプロイした後、BFF の HTTPS オリジンと、テスト用テナントですでに保存済みの合成評価ラン ID を指定して、読み取り専用の受入チェックを実行できます。対象オリジンを確認し、発行元から取得した、そのランの参照権限だけを持つ短命の JWT を入力してください。トークンは非表示のプロンプト（非対話時は標準入力）で受け取り、結果 JSON には含めません。
+
+```bash
+.venv/bin/python -m tests.security.stamp_http_acceptance --origin "$GIS_BFF_ORIGIN" --run-id "$GIS_SYNTHETIC_RUN_ID"
+```
+
+合格条件は `/readyz` が PostGIS を準備済みと報告し、同じランへの匿名参照が拒否され、JWT 付き参照では指定したランが返ることです。このチェックはランを作成せず、レスポンスの本文も出力しません。DB ログインが所定の Entra ID であること、デプロイ済みリビジョンが承認済みイメージであること、Key Vault／Ledger／Fabric の受入は別途確認してください。
+
+切り替え前に、合格したリリース CI のコミットと API／BFF のイメージダイジェストを照合し、現在のリビジョンとダイジェストを記録します。新リビジョンで受入チェックに失敗した場合は、承認済みの旧リビジョンに戻し、同じチェックを再実行します。旧リビジョンと互換性が確認できない DB 移行を伴う場合は、イメージだけで切り戻さず、事前に検証済みの復旧手順に従ってください。
+
+API の実行イメージは Alpine 上の Python 3.12 を使い、固定依存はビルド済みホイールからのみインストールします。インストール後、実行環境から `pip` と再導入用の `ensurepip` を削除します。BFF は Node.js の組み込みモジュールだけで動作するため、実行イメージに npm／Yarn は含めません。
+
+**本番リリースは保留。** 既存環境の更新前に旧 API と生データのミラーを停止してください。移行 `006` は対象オブジェクトの所有者として、`psql "$GIS_ADMIN_DATABASE_URL" -X --single-transaction -v ON_ERROR_STOP=1 -f db/migrations/006_release_safety.sql` のように適用します。`BYPASSRLS` は不要ですが、旧ログイン `gis_app_user` が存在する場合はその変更権限も必要です。
+
+移行 `006` は単一の SQL 文なので、明示的なトランザクションなしでも途中まで適用されることはありません。旧 DB 内鍵が残っていると `LEGACY_PII_REQUIRES_MIGRATION` で停止し、鍵と RLS 設定を保持します。`ON_ERROR_STOP=1` を指定しないと、SQL エラーがあっても `psql` が終了コード `0` を返すことがあります。失敗後に後続の移行を実行しないでください。旧バックアップの廃止と信頼できる原本からの再取込、実 Azure Key Vault／Ledger／Fabric の検証はリリース前に別途必要です。
 
 ### PII 鍵管理と消去
 
 `GIS_PII_KEY_DIRECTORY` は、プロセス専用の権限 `0700` を持つ絶対パスにします。本番の PII 保存・復号・消去には `GIS_PII_KEY_VAULT_KEY_ID`（`https://<vault>.vault.azure.net/keys/<name>/<version>`）を指定します。非エクスポートの RSA 鍵（HSM 保護を推奨）を用い、アプリのマネージド ID に対象鍵だけの `Key Vault Crypto Service Encryption User` を付与します。ユーザー割り当て ID を使う場合は `GIS_PII_MANAGED_IDENTITY_CLIENT_ID` も指定します。スタンプごとに鍵とボリュームを分離します。Vault や鍵設定の異常時に本番で平文鍵へフォールバックしません。
 
-マネージド鍵の運用では `GIS_PII_KEY_VOLUME_ID` も必須です。初回設定または既存環境の更新時に、実際にマウントされた鍵ボリュームを確認し、スタンプごとに異なる UUID を小文字32桁の16進数（ハイフンなし）で設定します。その値と改行だけを `GIS_PII_KEY_DIRECTORY` 直下の `.gis-pii-volume-id`（権限 `0600`）に一度だけ記録し、API・取込・鍵移行で同じ設定を使います。実行時にマーカーを自動作成しません。マウント障害時に空ディレクトリへマーカーを再作成したり、別ボリュームへコピーしたりしないでください。
+スタンプの Bicep は Standard Vault を作成するだけで、鍵・鍵ボリューム・PII 専用 ID・データプレーン権限は構成しません。HSM 保護の `RSA-HSM` を採用する場合は Premium Vault を別途用意してください。PII 処理には Web／ACR 用や PostgreSQL 用の ID を再利用せず、専用 ID を必要なワークロードにだけ割り当てます。ロールのスコープは Vault 全体ではなく対象鍵リソースとし、`Key Vault Secrets User` は PII 処理には不要です。別途管理するアプリ設定・マウントが再プロビジョニングで消えないことを、切り替え前に確認してください。
+
+以前のテンプレートが共用 ID に作成した Vault スコープの `Key Vault Secrets User` と `Key Vault Crypto Service Encryption User` は、[増分デプロイ](https://learn.microsoft.com/azure/azure-resource-manager/templates/deployment-modes#incremental-mode)で自動削除されません。既存環境では先に現行の鍵と版を維持したまま専用 ID で合成データのラップ・アンラップを確認し、依存処理を切り替えます。その後、対象 Vault・共用 ID のプリンシパル・ロールが一致する旧割り当てを ID で特定して個別に廃止し、継承分を含めて共用 ID に Vault のデータアクセスが残っていないことを確認します。この切り替えで鍵や鍵エンベロープを削除しないでください。
+
+マネージド鍵の運用では `GIS_PII_KEY_VOLUME_ID` も必須です。初回設定または既存環境の更新時に、実際にマウントされた鍵ボリュームを確認し、スタンプごとに異なる UUID を小文字32桁の16進数（ハイフンなし）で設定します。その値と改行だけを `GIS_PII_KEY_DIRECTORY` 直下の `.gis-pii-volume-id`（権限 `0600`）に一度だけ記録します。ディレクトリとマーカーは実行プロセスの UID が所有し、API・取込・鍵移行は同じ UID と設定を使います。実行時にマーカーを自動作成しません。マウント障害時に空ディレクトリへマーカーを再作成したり、別ボリュームへコピーしたりしないでください。
 
 区画ごとのデータ鍵は `RSA-OAEP-256` でラップし、鍵の版とともに専用ボリュームにのみ保持します。DB は不透明な区画鍵 ID で参照し、鍵やエンベロープを保存しません。KEK をローテーションする場合は同じ Vault・鍵名の新しい版を設定し、古いエンベロープが残る間はその版の復号を維持します。
 
@@ -119,6 +185,10 @@ Ledger の `gis-audit-v1` コレクションには、監査行のソルト付き
 
 ### Fabric 向け集計スナップショット
 
+この Bicep は Fabric の容量・ワークスペース・接続・ミラー項目を作成しません。ARM パラメーター `enableFabricMirroring` の既定値は `false` です。`DEPLOYMENT_STAMP` で `true` にしても `fabricMirroringRequested` が外部構成の意向を示すだけです。`fabricMirroringEnabled=false` はこのデプロイがミラーを有効にしないことを示し、既存のミラーを停止した証拠ではありません。`SHARED_RLS` はこの配信の対象外です。
+
+外部構成では、承認済みの書き込み可能な専用 PostgreSQL プライマリと稼働中の Fabric 容量を指定します。[Microsoft の前提条件](https://learn.microsoft.com/fabric/mirroring/azure-database-postgresql-tutorial)に従って、サーバーのシステム割り当て ID を有効にしてプライマリにし、`wal_level=logical`、`azure_cdc`、ワーカー枠とネットワーク接続を確認します。このフラグは既存サーバーの ID や CDC 設定を変更しません。ユーザー割り当て ID だけでは [Fabric の要件](https://learn.microsoft.com/fabric/mirroring/azure-database-postgresql-limitations#network-and-connectivity-security)を満たしません。接続用 DB ログインは発行担当と分離し、複製に必要な権限と対象集計表の所有権だけを付与します。
+
 DB 所有者は、専用の `DEPLOYMENT_STAMP` と同じテナント専用の配信先であることを確認し、`gis_core.fabric_snapshot_scope` に対象 `tenant_id` を1件登録します。発行担当の専用ログインには `gis_fabric_publisher_role` を付与します。このロールに生データの読み取り権限や、スナップショットへの直接書き込み権限はありません。
 
 DB 所有者は、対象テナントの出力許可を確認したうえで、版・地域ごとの候補を事前に取得します。審査では、過去に公開した集計との差分から個別取引を推定できないかを確認してください。`k ≥ 10` やハッシュの一致だけでは、このリスクを排除できません。
@@ -135,6 +205,14 @@ VALUES ('<tenant_id>', '<release_id>', '<region_code>', '<reviewed_content_sha25
 ```
 
 発行担当は `SELECT gis_core.materialize_fabric_sales_snapshot('<release_id>', '<region_code>');` を実行します。出力許可と承認の両方が必要です。集計結果が審査後に変わった場合は再審査が必要で、未承認・不一致の場合は行を公開しません。同じ区画の複数取引は先に平均し、区画を一票として集計します。同じ版・地域の再実行は、初回が0件でも再集計しません。承認を取り消しても、公開済みの行や OneLake 上のコピーは削除されません。既に行が入っている旧スナップショットは、新マイグレーションの制約を満たさないため、移行前に処理と配信先の確認が必要です。
+
+Fabric で **Mirror all data** をオフにし、`gis_core.fabric_sales_snapshot` だけを選択します。リポジトリの SQL publication の存在だけでは、実際のミラー対象を証明できません。対象ミラーに対応する有効な publication 名を [Azure CDC の追跡対象](https://learn.microsoft.com/azure/postgresql/integration/concepts-fabric-mirroring#monitor)で確認し、同じソース DB に対して次の読み取り専用チェックを実行します。
+
+```bash
+psql -X -v fabric_publication="$TRACKED_PUBLICATION" -f infra/fabric/verify-onelake-publication.sql
+```
+
+このチェックとは別に Fabric の複製状態、承認済み集計との一致、SQL エンドポイントと OneLake の権限を確認してください。ソースの権限は継承されません。旧ミラーの停止や対象変更とは別に、既存のファイル・履歴・エクスポート・バックアップに残った生データの廃止を確認します。
 
 ---
 
@@ -169,16 +247,47 @@ psql "$GIS_ADMIN_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f db/tests/02_fabric_snaps
 # 6. デモ Web UI & BFF コントラクトテスト（PostGIS 経路は上記 pytest で検証）
 node web/e2e/run_e2e_tests.mjs
 
-# 7. 公式 TLC v1.8.0 の JAR を TLA_TOOLS_JAR に指定して証跡 JSON を生成
+# 7. 公式 TLC v1.8.0 の JAR を TLA_TOOLS_JAR に指定して開発時の証跡 JSON を生成
 .venv/bin/python tests/security/run_quality_gates.py --output /tmp/gis-release-evidence.json
+
+# リリース検証では Lean 対象の仕様と実装で証明率100%を要求する
+.venv/bin/python tests/security/run_quality_gates.py --require-complete-formal-coverage --output /tmp/gis-release-evidence.json
 ```
 
-品質ゲートは、検証コマンドを起動できない場合は `BLOCKED`、時間切れは `FAIL` と記録し、残りのゲートと証跡 JSON の出力を続けます。どちらの場合も終了コードは非ゼロです。
+品質ゲートは、検証コマンドを起動できない場合は `BLOCKED`、時間切れは `FAIL` と記録し、残りのゲートと証跡 JSON の出力を続けます。どちらの場合も終了コードは非ゼロです。PostGIS と Lean を含む pytest 全体の実行上限は10分です。この上限は性能ベンチマークの合格基準とは別です。
+証跡スキーマ `3.7.0` の pytest `failed_tests` には失敗したテストのクラス名・名前・結果（`failure` または `error`）を記録します。空配列は失敗なし、`null` は JUnit を取得できなかったことを示します。失敗メッセージやトレースバックはこのフィールドに含めません。Azure 上の API の Entra DB 接続と発行元の実トークンによる認証は、ローカル合格とは別に `live_cloud_gates` の `azure_stamp_api_live_authentication` に記録します。
 検証前後に、Git のコミットと作業ツリー（未追跡・非無視ファイルを含む）の SHA-256 を記録します。前後で変更を検出した場合は `FAIL`、取得できない場合は `BLOCKED` です。ローカル証跡は `local_worktree` として区別し、GitHub Actions では前後とも `GITHUB_SHA` のクリーンなチェックアウトでなければコミットの証跡として扱いません。比較対象に混ざらないよう、出力先はリポジトリ外に指定してください。
 DB ゲートを実行する前に、4つの DSN が同じ PostgreSQL 17／PostGIS データベースを指し、アプリ・プラットフォーム・Ledger に各専用の非所有者ログインを使っていることを確認します。条件を満たさない場合は DB ゲートを実行せず、証跡に結果を記録します。これは接続の取り違えを検出するもので、DB が廃棄可能であることの証明ではありません。本番や共有 DB に対して `GIS_TEST_ISOLATED=1` を設定しないでください。
 初期化時に、マイグレーション・合成シード・Fabric 設定を適用した順序と SHA-256 を同じトランザクションで記録します。品質ゲートと実 DB の pytest は、この記録が作業ツリーの SQL と一致する場合だけ実行します。手動で初期化した DB や入力が変わった DB は、記録を後付けせず、新しい廃棄可能な DB に作り直してください。
-PostGIS のゲートは BFF 経由の必須ケースが実際に通過したことを JUnit 結果で確認し、`live_bff_postgis_passed` として記録します。
+PostGIS のゲートは、BFF 経由で本番プロファイルの API に合成 RS256 トークンを送り、評価結果を実 PostGIS に保存できることを確認します。トークン未提示・対象外の `aud`・開発用 HS256 は拒否されなければなりません。この必須ケースの JUnit 結果を `live_bff_postgis_passed` に記録します。これは実発行元や Azure 上の DB 認証の確認とは別です。
 Lean のゲートは必須20定理がコンパイル済み環境に存在することを確認し、定理ごとの依存公理を記録します。許可する公理は Lean 標準の `propext` と `Quot.sound` のみです。
+別の必須ゲート `lean4_implementation_coverage` は、出荷する Python の AST から査定の件数判定、事例の採否と理由コード、商圏の公開集計式を抽出します。採用件数の判定は任意の件数、採否と理由コードは8つの比較結果の全256組み合わせについて、Lean の仕様と一致することを証明します。商圏は丸め済みの3つの排他的な人口値から得る5つの公開集計値が、包含排除と差分の恒等式を満たすことを証明します。別に、採用 ID と判定結果を実 Python 関数で少なくとも10,000件 Lean と照合し、2件・3件の両境界を含めます。必須20定理に対応する JUnit ケースの欠落・重複・スキップ・失敗、または Fabric SQL テストの失敗も不合格です。
+
+`formal_release_gate` の分母はファイル数ではなく、[Lean で仕様化できる振る舞いの台帳](tests/security/formal_release_coverage.py)です。査定・商圏の計算、認可、SQL の公開規則、状態遷移など、入力と結果を定義できるプロジェクト固有のルールを登録します。新しい対象ルールは証明が未実装でも登録し、分母に含めます。証跡は規則ごとの対象ソース・必要定理と、仕様・実装それぞれの証明済み数、未証明項目、割合を記録します。
+
+仕様側は Lean で検査済みの定理、実装側は出荷ソースに結び付いた精緻化の証明だけを数えます。部分証明は、成立した範囲に対応する独立した項目だけに加算します。有限モデル検査、テスト合格、モデル側だけの定理は実装の証明になりません。外部サービスの稼働、言語やライブラリ自体の正しさ、通信、UI の描画、説明文は分母に入れず、必要な実機確認は別ゲートで行います。両方100%でなければ、リリース検証コマンドと GitHub Actions の PR・`main`・タグの各実行は失敗します。ドラフト PR でもタグを作らず検証できます。GitHub のタグ作成や手動リリース自体を制限する設定ではありません。
+
+Fabric の[公開範囲確認スクリプト](infra/fabric/verify-onelake-publication.sql)は、指定した publication がスキーマ単位・全テーブルの公開でなく、対象の集計表1つだけを明示公開するときに限り合格することを Lean で証明します。`lean4_fabric_publication_scope` は同じ判定規則から SQL と psql 命令を含む全スクリプトを生成し、運用ファイルとバイト単位で照合します。証明はカタログの意味と PostgreSQL／psql の実行規則を前提とし、Fabric が実際にその publication を使うことは証明しません。
+`lean4_fabric_materialization` は [SQL マイグレーション `008`](db/migrations/008_fabric_snapshot_materialization.sql) を照合します。同一区分で異なる筆が10件未満の集計は開示せず、新規公開ではエクスポート利用権があり、承認した集計と候補のダイジェストが一致することを要求します。再試行は既存件数だけを返します。
+
+[人口メッシュのマイグレーション `020`](db/migrations/020_mesh_count_visibility.sql)も、`lean4_mesh_count_visibility` で全 SQL を照合します。集計版・地域・利用権が一致する行だけを返し、秘匿セルの人口と世帯数を `NULL` にし、公開セルの `0` を保持することを証明します。アプリロールへ再付与する列に秘匿対象が含まれないことも検証します。利用権関数と PostgreSQL の権限評価は別の境界で、別経路から継承した権限まで保証するものではありません。
+
+ジョブ完了は Python のインメモリ処理と [SQL マイグレーション `022`](db/migrations/022_job_completion_deadline.sql) の両方を検証します。実コードに結び付いた証明は、実行中のジョブで試行トークンが一致し、締切より前の場合だけ結果を保存できることを示します。SQL は事前確認と更新時の両方で期限を確認し、更新行が返らなければ失敗します。この証明は PostgreSQL のロック・実行規則と、比較可能な時刻を前提とします。
+ジョブ登録の再試行はテナントと冪等キーの組で分離し、同じジョブ種別とペイロードの場合だけ既存の結果を返します。インメモリ処理は正規化 JSON のダイジェストを、PostgreSQL は JSONB の等価性を使います。証明は各比較の結果をそのまま扱い、両表現が全入力で同じ等価関係を持つとは仮定しません。
+
+Oracle 空間データの取り込みは、許可 SRID と検証条件から隔離理由を決める順序、および合格・隔離したレコードを分ける処理を出荷コードと照合します。CRS 変換・ジオメトリの修復・数値比較そのものは、変換ライブラリや実数値計算の境界に残します。
+
+認証では、検証済み JWT の発行者・対象・有効期間、テナントと主体の必須性、ヘッダー等と署名済み属性の不一致を確認する処理を証明します。テナント必須のデモ経路も対象です。公開ワークフローでは、検証済み版だけの公開、凍結後の変更と種別移動の禁止、テナント・データ種別ごとの公開ポインターと一度限りのロールバックを、移行 SQL とワーカー実装に結び付けます。
+
+RLS は空間データ・人口メッシュ・保存済み分析と証跡について、テナント・有効な地域利用権・凍結済み版を検証します。タイルはズーム上限を、審査は DB セッションに結び付いた有資格審査者と実際の作成者の分離を確認します。消去は意図の記録、区画鍵とその一時ファイルの削除、確定前の同期、保留中の復号拒否と価格の不変性を対象とします。バックアップ・別ボリュームや稼働中の Key Vault はこの証明に含めません。
+
+商圏の実データ経路とデモ格子経路では、道路の方向と時間制約、人口按分、秘匿セルの寄与、丸め後の包含排除、追加人口の上限を検証します。負の人口や、追加人口が候補人口を超える結果は拒否します。最短経路、ジオメトリの面積・距離、浮動小数点処理そのものは証明対象外です。
+
+査定の追加証明は、基準日と情報締切、採用条件、表示距離を丸める前の PostGIS の検索半径判定、価格計算と説明追加時の価格不変性を実装に結び付けます。型変換・浮動小数点・丸めと PostGIS の数値処理は、それぞれ言語・ライブラリの意味を前提とします。[PDD Kit の対応表](https://github.com/githubnext/pdd-kit/blob/dfd6009c5163c6982624a3f9fed40a748c59e806/packages/core/docs/proof-backends.md)のバックエンドでも Python／PostgreSQL の直接証明には対応していないため、このプロジェクトでは出荷コードから抽出・照合した Lean の証明を用います。
+
+デプロイの証明は Bicep をローカルでコンパイルした ARM を読み、分離モードの既定値と排他的選択、ネットワーク設定、DB の条件付き作成と出力、Fabric の外部構成意向を検証します。Azure のプロバイダーが設定を適用することや、実際の通信経路の疎通は別途確認します。
+
+API の証明は OpenAPI と実際のルート、BFF の転送、PostGIS／デモの入力条件、エラーのステータス・本文を照合します。JSON の成功応答は送信するバイト列を対応する OpenAPI スキーマで検証し、不適合なら本文を返さず `500 RESPONSE_CONTRACT_VIOLATION` を返します。Lean はスキーマの選択と検証済み本文だけを送信する分岐を検査します。JSON の解析・直列化と JSON Schema バリデーター自体の正しさは外部ライブラリの前提です。ベクタータイルは JSON と異なり、バイナリのメディア型とキャッシュ制御を照合します。
 TLC は JAR の作業用コピーを固定の SHA-256 と照合し、一致したコピーだけを実行します。不一致の場合は Java を起動せず、TLA+ ゲートを `FAIL` とします。
 `GisWorkflow.cfg` の末尾の `INVARIANTS` には、公開版の一意性、ジョブのフェンシング、審査の職務分掌に対応する3項目を指定します。ゲートは実行する設定の一覧を照合し、欠落や変更があれば `FAIL` とします。
 

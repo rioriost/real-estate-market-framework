@@ -6,8 +6,10 @@
 
 import GisSpec.State
 import GisSpec.Theorems
+import Lean.Data.Json
 
 open GisSpec
+open Lean (Json toJson)
 
 /-- Simple deterministic LCG pseudo-random generator matching Python/SQL test harness. -/
 def nextRand (state : Nat) : Nat :=
@@ -99,17 +101,14 @@ def formatStringList (xs : List String) : String :=
 def boolToJson (b : Bool) : String :=
   if b then "true" else "false"
 
+private def seedValuation (sales : List SaleCandidate) : List SaleCandidate × ValuationOutcome :=
+  let eligible := selectEligibleSales 1 1 600 ⟨274, 274⟩ sales
+  (eligible, evaluateValuation eligible 150 3)
+
 def runSeedTrace (seed : Nat) : String :=
-  let clk : Clock := { asOfDays := 274, knownAtDays := 274 }
-  let subjectAreaM2 : Nat := 150
-  let subjectZone : Nat := 1
-  let radiusM : Nat := 600
-  let minComps : Nat := 3
   let reqTenant : Nat := 1
-  let sales := genSales seed
-  let eligible := selectEligibleSales reqTenant subjectZone radiusM clk sales
+  let (eligible, valOutcome) := seedValuation (genSales seed)
   let adoptedIds := eligible.map (fun s => s.saleId)
-  let valOutcome := evaluateValuation eligible subjectAreaM2 minComps
   let (valStatus, refPriceYen) :=
     match valOutcome with
     | ValuationOutcome.insufficientEvidence => ("insufficient_evidence", 0)
@@ -157,7 +156,32 @@ def hasBatchFlag : List String → Option (Nat × Nat)
   | _ :: rest => hasBatchFlag rest
   | [] => none
 
+private def valuationCase (seed : Nat) : Json :=
+  let sales := genSales seed
+  let (eligible, outcome) := seedValuation sales
+  let status := match outcome with
+    | .insufficientEvidence => "insufficient_evidence"
+    | .completed _ => "completed"
+  Json.mkObj [
+    ("seed", toJson seed),
+    ("sales", toJson (sales.map fun s => Json.mkObj [
+      ("id", toJson s.saleId), ("tenant", toJson s.tenantId), ("zone", toJson s.zone),
+      ("distance", toJson s.distanceM), ("start", toJson s.txStartDays), ("end", toJson s.txEndDays),
+      ("published", toJson s.publishedDays), ("unit_yen", toJson s.adjustedUnitPrice),
+      ("verified", toJson s.verifiedAndEntitled)
+    ])),
+    ("adopted_ids", toJson (eligible.map (·.saleId))),
+    ("status", toJson status)
+  ]
+
 def main (args : List String) : IO Unit := do
+  if let ["--runtime-valuation-batch", countStr] := args then
+    let some count := countStr.toNat? | throw (IO.userError "Expected a natural case count")
+    let mut items := #[]
+    for i in [0:count] do
+      items := items.push (valuationCase (i + 1))
+    IO.println (Json.arr items).compress
+    return
   match hasBatchFlag args with
   | some (startSeed, count) =>
       let mut items : List String := []

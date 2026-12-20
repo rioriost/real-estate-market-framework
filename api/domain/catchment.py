@@ -89,6 +89,8 @@ def compute_spatial_catchment(
     cells = []
     suppressed = 0
     for mesh in meshes:
+        if mesh.population is not None and mesh.population < 0:
+            raise ValueError("INVALID_CATCHMENT_POPULATION")
         if interpolation_mode == "areal_polygon":
             area = mesh.geometry.area
             weights = [min(1.0, mesh.geometry.intersection(poly).area / area) for poly in (a, b, overlap, union, added)]
@@ -119,6 +121,8 @@ def compute_spatial_catchment(
         raise RuntimeError("CATCHMENT_POPULATION_NOT_CONSERVED")
     # Round disjoint components before recombining, so the public counts conserve population as well.
     a_only, shared, b_only = (round(value) for value in (pa - po, po, pd))
+    if b_only > b_only + shared:
+        raise RuntimeError("CATCHMENT_ADDED_POPULATION_EXCEEDS_CANDIDATE")
     return {
         "pop_a": a_only + shared, "pop_b": b_only + shared, "pop_overlap": shared,
         "pop_union": a_only + shared + b_only, "pop_added_b": b_only, "conservation_holds": conservation,

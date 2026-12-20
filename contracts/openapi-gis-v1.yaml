@@ -8,6 +8,12 @@ info:
     /v1/catchments/runs aliases remain available. Ledger anchoring of new
     PostgreSQL audit records is asynchronous. JSON errors use an error code
     and may include a message; POST payloads are limited to 1 MiB.
+    The optional x-demo-request overlay applies only to the local demo.
+    Ignored fields are not read; optional fields can be omitted; overrides
+    replace a field schema. Effective fields describe runtime coercions and
+    fallbacks, not raw JSON input validation. If no required fields remain after
+    applying x-demo-request, the caller may omit the request body; the API treats
+    it as {}.
 security: [{Bearer: []}]
 paths:
   /v1/valuations:
@@ -31,8 +37,14 @@ paths:
                 area_m2: {type: number, exclusiveMinimum: 0, default: 150}
                 zone_category: {type: string, enum: [residential, commercial, industrial], default: residential}
                 land_type: {type: string, enum: [vacant_land, land_with_building], default: vacant_land}
+      x-demo-request:
+        ignored: [subject_site_id]
       responses:
-        '200': {description: Valuation result or insufficient evidence}
+        '200':
+          description: Valuation result or insufficient evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValuationResult'}
         '400':
           description: Invalid JSON or valuation parameters (including numeric overflow), or missing PostGIS subject ID
           content:
@@ -51,6 +63,8 @@ paths:
                 properties: {error: {const: SUBJECT_SITE_NOT_FOUND_OR_NOT_ENTITLED}}
         '409': {$ref: '#/components/responses/IdempotencyConflict'}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/catchments:
     post:
@@ -67,20 +81,59 @@ paths:
               properties:
                 site_a_id: {type: string}
                 site_b_id: {type: string}
-                release_id: {type: string, description: Census release of kind estat_mesh; defaults to the current tenant publication}
-                road_release_id: {type: string, description: Release of kind road_graph for network mode; defaults to the current tenant publication}
+                release_id: {type: [string, 'null'], minLength: 1, description: Census release of kind estat_mesh; omitted or null selects the current tenant publication}
+                road_release_id: {type: [string, 'null'], minLength: 1, description: Release of kind road_graph for network mode; omitted or null selects the current tenant publication}
                 cutoff_minutes: {type: integer, minimum: 1, maximum: 120, default: 10}
                 geometry_mode: {type: string, enum: [network, euclidean], default: network}
-                interpolation_mode: {type: string, enum: [centroid, areal_polygon], default: centroid}
+                interpolation_mode: {type: string, enum: [centroid, areal_polygon, areal], default: centroid, description: The legacy areal alias is normalized to areal_polygon}
                 bridge_open: {type: boolean, default: true}
+      x-demo-request:
+        ignored: [site_a_id, site_b_id, release_id, road_release_id]
+        overrides:
+          geometry_mode: {type: string, enum: [network, euclidean, geodesic], default: network}
+        effective:
+          store_a:
+            coercion: tuple-first-two-int
+            default: [3, 3]
+            grid: [5, 8]
+            rejected: INVALID_CATCHMENT_PARAMETERS
+            description: Convert the first two iterable entries to zero-based row and column; invalid or out-of-grid coordinates are rejected.
+          store_b:
+            coercion: tuple-first-two-int
+            default: [1, 5]
+            grid: [5, 8]
+            rejected: INVALID_CATCHMENT_PARAMETERS
+            description: Convert the first two iterable entries to zero-based row and column; invalid or out-of-grid coordinates are rejected.
       responses:
-        '200': {description: Catchment result; confidential mesh populations and contributions are null}
-        '400': {description: Invalid JSON or catchment parameters}
+        '200':
+          description: Catchment result; confidential mesh populations and contributions are null
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatchmentResult'}
+        '400':
+          description: Invalid JSON or catchment parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error:
+                    enum: [INVALID_JSON_PAYLOAD, INVALID_CATCHMENT_CUTOFF, INVALID_CATCHMENT_PARAMETERS, CATCHMENT_SITES_REQUIRED, INVALID_CATCHMENT_RELEASE_ID, CATCHMENT_SITES_MUST_SHARE_REGION, INVALID_STORE_GEOMETRY, INVALID_ROAD_GEOMETRY, INCONSISTENT_ROAD_TOPOLOGY, STORE_NOT_REACHABLE_FROM_ROAD_NETWORK, UNSUPPORTED_GEOMETRY_MODE, INVALID_CATCHMENT_POPULATION]
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
         '403': {$ref: '#/components/responses/PrincipalForbidden'}
-        '404': {description: Sites or entitled releases of the required kinds unavailable}
+        '404':
+          description: Sites or entitled releases of the required kinds unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  error:
+                    enum: [CATCHMENT_RELEASE_NOT_SPECIFIED_OR_PUBLISHED, STORE_SITE_NOT_FOUND_OR_NOT_ENTITLED, MESH_RELEASE_HAS_NO_ENTITLED_CELLS, ROAD_RELEASE_HAS_NO_ENTITLED_EDGES, ANALYSIS_RUN_NOT_ENTITLED]
         '409': {$ref: '#/components/responses/IdempotencyConflict'}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}:
     parameters: [{$ref: '#/components/parameters/RunId'}]
@@ -88,10 +141,16 @@ paths:
       operationId: getRun
       summary: Retrieve persisted run status and result
       responses:
-        '200': {description: Analysis run detail}
+        '200':
+          description: Analysis run detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AnalysisRun'}
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
         '403': {$ref: '#/components/responses/PrincipalForbidden'}
         '404': {$ref: '#/components/responses/RunNotFound'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}/evidence:
     parameters: [{$ref: '#/components/parameters/RunId'}]
@@ -99,10 +158,26 @@ paths:
       operationId: getRunEvidence
       summary: Retrieve comparable decisions or mesh contributions with release provenance
       responses:
-        '200': {description: Evidence records}
+        '200':
+          description: Evidence records; demo valuations do not populate this separate projection
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run_id, release_id, evidence]
+                additionalProperties: false
+                properties:
+                  run_id: {type: string}
+                  release_id: {type: [string, 'null']}
+                  evidence:
+                    anyOf:
+                      - {type: array, items: {$ref: '#/components/schemas/ComparableDecision'}}
+                      - {type: array, items: {$ref: '#/components/schemas/MeshContribution'}}
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
         '403': {$ref: '#/components/responses/PrincipalForbidden'}
         '404': {$ref: '#/components/responses/RunNotFound'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}/reviews:
     parameters: [{$ref: '#/components/parameters/RunId'}]
@@ -117,8 +192,15 @@ paths:
               properties:
                 decision: {type: string, enum: [approved, rejected], default: approved}
                 comment: {type: string}
+      x-demo-request:
+        effective:
+          reviewer_id: {coercion: unsigned-truthy-str-or-actor, default: appraiser-sato}
       responses:
-        '200': {description: PostgreSQL audit record; ledger_receipt_id is null}
+        '200':
+          description: Review audit record; ledger_receipt_id is null
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Review'}
         '400':
           description: Invalid JSON, decision, or comment
           content:
@@ -146,6 +228,8 @@ paths:
                 properties:
                   error: {enum: [SOD_SELF_APPROVAL_FORBIDDEN, RUN_ALREADY_REVIEWED, UNFROZEN_RELEASE_REVIEW_FORBIDDEN]}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/runs/{run_id}/exports:
     parameters: [{$ref: '#/components/parameters/RunId'}]
@@ -160,7 +244,19 @@ paths:
               properties:
                 format: {const: report, default: report}
       responses:
-        '200': {description: JSON object with format and run}
+        '200':
+          description: JSON report of an approved run
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [format, run]
+                additionalProperties: false
+                properties:
+                  format: {const: report}
+                  run:
+                    $ref: '#/components/schemas/AnalysisRun'
+                    properties: {status: {const: approved}}
         '400':
           description: Invalid JSON or unsupported export format
           content:
@@ -179,6 +275,8 @@ paths:
                   error: {enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING, EXPORT_NOT_ENTITLED_OR_UNAPPROVED]}
         '404': {$ref: '#/components/responses/RunNotFound'}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '501':
           description: Export is unavailable in demo mode
           content:
@@ -207,10 +305,29 @@ paths:
           content:
             application/vnd.mapbox-vector-tile:
               schema: {type: string, format: binary}
-        '400': {description: Invalid tile parameters}
+        '400':
+          description: Invalid tile parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {const: INVALID_TILE_PARAMETERS}}
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
-        '403': {description: Principal binding failed or requested region or zoom is outside the current dataset entitlement}
-        '501': {description: Demo mode cannot serve PostGIS tiles (TILES_REQUIRE_POSTGIS)}
+        '403':
+          description: Principal binding failed or requested region or zoom is outside the current dataset entitlement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING, TILE_NOT_ENTITLED]}}
+        '501':
+          description: Demo mode cannot serve PostGIS tiles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {const: TILES_REQUIRE_POSTGIS}}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/pii/decrypt:
     post:
@@ -226,8 +343,27 @@ paths:
               properties:
                 parcel_pseudo_id: {type: string, pattern: '\S'}
                 access_reason: {type: string, minLength: 5, description: At least five characters after trimming whitespace}
+      x-demo-request:
+        optional: [parcel_pseudo_id]
+        overrides:
+          parcel_pseudo_id: {type: string, pattern: '\S', default: parcel-p-001}
       responses:
-        '200': {description: Cleartext and PostgreSQL audit ID; ledger_receipt_id is null}
+        '200':
+          description: Cleartext and its access audit ID; ledger_receipt_id is null
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parcel_pseudo_id, lot_number_cleartext, owner_name_cleartext, audit_id, audit_backend, ledger_receipt_id]
+                additionalProperties: false
+                properties:
+                  parcel_pseudo_id: {type: string}
+                  lot_number_cleartext: {type: string}
+                  owner_name_cleartext: {type: string}
+                  audit_id: {type: string}
+                  audit_backend: {enum: [postgresql, demo_memory]}
+                  ledger_receipt_id: {const: null}
+                  key_vault_kid: {type: string, description: Demo only}
         '400':
           description: Invalid JSON or missing or invalid parcel ID
           content:
@@ -254,6 +390,8 @@ paths:
                 properties: {error: {const: PII_ERASURE_PENDING}}
         '410': {$ref: '#/components/responses/ParcelErased'}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503':
           description: Database is not configured, or the key, key volume, Key Vault, or database is unavailable
           content:
@@ -273,6 +411,11 @@ paths:
               properties:
                 parcel_pseudo_id: {type: string, pattern: '\S'}
                 reason: {type: string, minLength: 5, description: At least five characters after trimming whitespace}
+      x-demo-request:
+        optional: [parcel_pseudo_id, reason]
+        overrides:
+          parcel_pseudo_id: {type: string, pattern: '\S', default: parcel-p-001}
+          reason: {type: string, minLength: 5, default: 'GDPR/APPI 削除請求に基づく暗号学的消去'}
       responses:
         '200':
           description: Key deletion completed; PostGIS records both request and completion audits.
@@ -286,6 +429,8 @@ paths:
                   parcel_pseudo_id: {type: string}
                   audit_id: {type: string, description: Erasure completion audit ID}
                   request_audit_id: {type: string, description: Original erasure request audit ID in PostGIS mode}
+                  audit_backend: {enum: [postgresql, demo_memory]}
+                  ledger_receipt_id: {type: 'null'}
         '400':
           description: Invalid JSON or missing or invalid parcel ID or erasure reason
           content:
@@ -305,6 +450,8 @@ paths:
         '404': {$ref: '#/components/responses/ParcelNotFound'}
         '410': {$ref: '#/components/responses/ParcelErased'}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503':
           description: Database is not configured, or key deletion could not be confirmed; retry the same parcel to resume any committed request
           content:
@@ -325,26 +472,248 @@ paths:
                 properties:
                   reviews:
                     type: array
-                    items: {$ref: '#/components/schemas/AuditAnchor'}
+                    items: {$ref: '#/components/schemas/ReviewAudit'}
                   pii_audit_logs:
                     type: array
-                    items: {$ref: '#/components/schemas/AuditAnchor'}
+                    items: {$ref: '#/components/schemas/PiiAccessAudit'}
+                  review_logs:
+                    type: array
+                    items: {$ref: '#/components/schemas/ReviewAudit'}
+                    description: PostGIS compatibility alias for reviews.
+                  pii_access_logs:
+                    type: array
+                    items: {$ref: '#/components/schemas/PiiAccessAudit'}
+                    description: PostGIS compatibility alias for pii_audit_logs.
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
-        '403': {description: Missing audit role or principal binding failed}
+        '403':
+          description: Missing audit role or principal binding failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [PRINCIPAL_CLAIM_MISMATCH, PRINCIPAL_HEADER_BODY_MISMATCH, TENANT_CONTEXT_MISSING, ROLE_FORBIDDEN]}}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
   /v1/ai/nl-filter:
     post:
       operationId: parseNaturalLanguageFilter
       summary: Translate supported terms into a filter object without executing SQL
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                query_text: {type: string, default: ''}
       responses:
-        '200': {description: Filter object}
-        '400': {description: Invalid JSON (INVALID_JSON_PAYLOAD)}
+        '200':
+          description: Filter object
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [query_text, sql_injection_blocked, dsl_ast]
+                additionalProperties: false
+                properties:
+                  query_text: {type: string}
+                  sql_injection_blocked: {const: true}
+                  dsl_ast:
+                    type: object
+                    required: [zone_category, land_type, radius_m, as_of, known_at]
+                    additionalProperties: false
+                    properties:
+                      zone_category: {enum: [residential, commercial, industrial]}
+                      land_type: {enum: [vacant_land, land_with_building]}
+                      radius_m: {enum: [450, 500, 600, 800]}
+                      as_of: {const: '2026-10-01'}
+                      known_at: {enum: ['2026-10-01', '2026-10-20']}
+        '400':
+          description: Invalid JSON or nonstring query text
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [INVALID_JSON_PAYLOAD, INVALID_NL_QUERY_TEXT]}}
         '401': {$ref: '#/components/responses/AuthenticationRequired'}
         '403': {$ref: '#/components/responses/PrincipalForbidden'}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '500': {$ref: '#/components/responses/ResponseContractViolation'}
+        '502': {$ref: '#/components/responses/UpstreamUnavailable'}
         '503': {$ref: '#/components/responses/DatabaseUnavailable'}
 components:
   schemas:
+    RunIdentity:
+      type: object
+      required: [run_id, tenant_id, status, created_by]
+      properties:
+        run_id: {type: string}
+        tenant_id: {type: string}
+        status: {enum: [completed, insufficient_evidence, approved, rejected]}
+        created_by: {type: string}
+        input_hash: {type: string}
+        idempotency_key: {type: string}
+        rule_version: {type: string}
+        region_code: {type: string}
+    AnalysisRun:
+      anyOf:
+        - {$ref: '#/components/schemas/ValuationResult'}
+        - {$ref: '#/components/schemas/CatchmentResult'}
+    ValuationResult:
+      $ref: '#/components/schemas/RunIdentity'
+      required: [run_kind, as_of, known_at, release_id, subject, adopted_ids, adopted_count, median_unit_man_yen, unit_price_yen, total_man_yen, total_price_yen, range_min_man_yen, range_max_man_yen, min_price_yen, max_price_yen, evidences, ai_narrative]
+      properties:
+        run_kind: {const: valuation}
+        as_of: {type: string, format: date}
+        known_at: {type: string, format: date}
+        release_id: {type: string}
+        subject_site_id: {type: string, description: PostGIS only}
+        subject:
+          type: object
+          required: [location, area_m2, radius_m, zone_category, land_type]
+          properties:
+            location:
+              anyOf:
+                - {$ref: '#/components/schemas/CoordinatePair'}
+                - {type: 'null', description: Demo valuations have no authoritative subject coordinates}
+            area_m2: {type: number, exclusiveMinimum: 0}
+            radius_m: {type: number, exclusiveMinimum: 0}
+            zone_category: {enum: [residential, commercial, industrial]}
+            land_type: {enum: [vacant_land, land_with_building]}
+        adopted_ids: {type: array, items: {type: string}}
+        adopted_count: {type: integer, minimum: 0}
+        median_unit_man_yen: {type: number}
+        unit_price_yen: {type: integer}
+        total_man_yen: {type: number}
+        total_price_yen: {type: integer}
+        range_min_man_yen: {type: number}
+        range_max_man_yen: {type: number}
+        min_price_yen: {type: integer}
+        max_price_yen: {type: integer}
+        evidences: {type: array, items: {$ref: '#/components/schemas/ComparableDecision'}}
+        evidence: {type: array, items: {$ref: '#/components/schemas/ComparableDecision'}, description: PostGIS compatibility alias}
+        ai_narrative:
+          type: object
+          required: [guardrail_mode, llm_numeric_mutation_allowed, summary_ja, cited_sale_ids]
+          properties:
+            guardrail_mode: {const: GROUNDED_EVIDENCE_ONLY}
+            llm_numeric_mutation_allowed: {const: false}
+            summary_ja: {type: string}
+            cited_sale_ids: {type: array, items: {type: string}}
+    CoordinatePair:
+      type: array
+      minItems: 2
+      maxItems: 2
+      items: {type: number}
+    ComparableDecision:
+      type: object
+      required: [sale_id, parcel_pseudo_id, distance_m, zone_category, land_type, tx_end_date, published_at, base_unit_man_yen, time_adj_factor, adjusted_unit_man_yen, adopted, reason_code, reason, lot_number_masked, owner_name_masked, svg_x, svg_y]
+      additionalProperties: false
+      properties:
+        sale_id: {type: string}
+        parcel_pseudo_id: {type: string}
+        distance_m: {type: number, minimum: 0}
+        zone_category: {enum: [residential, commercial, industrial]}
+        land_type: {enum: [vacant_land, land_with_building]}
+        tx_end_date: {type: string, format: date}
+        published_at: {type: string, format: date}
+        base_unit_man_yen: {type: number}
+        time_adj_factor: {type: number}
+        adjusted_unit_man_yen: {type: number}
+        adopted: {type: boolean}
+        reason_code:
+          enum: [ADOPTED, EXCLUDED_OUTSIDE_RADIUS, EXCLUDED_ZONE_MISMATCH, EXCLUDED_LAND_TYPE_MISMATCH, EXCLUDED_MID_TRANSACTION, EXCLUDED_TX_AFTER_AS_OF, EXCLUDED_PUBLISHED_AFTER_KNOWN_AT, EXCLUDED_LOW_PRECISION, EXCLUDED_NON_POSITIVE_PRICE]
+        reason: {type: string}
+        lot_number_masked: {type: string}
+        owner_name_masked: {type: string}
+        svg_x: {type: number}
+        svg_y: {type: number}
+    CatchmentResult:
+      $ref: '#/components/schemas/RunIdentity'
+      required: [cutoff_minutes, geometry_mode, interpolation_mode, bridge_open, pop_a, pop_b, pop_overlap, pop_union, pop_added_b, conservation_holds, cells]
+      anyOf:
+        - required: [run_kind, release_id, road_release_id, site_a_id, site_b_id, site_locations]
+        - required: [store_a, store_b]
+      properties:
+        run_kind: {const: catchment, description: PostGIS only}
+        release_id: {type: string, description: PostGIS only}
+        road_release_id: {type: [string, 'null'], description: PostGIS only}
+        site_a_id: {type: string, description: PostGIS only}
+        site_b_id: {type: string, description: PostGIS only}
+        site_locations: {type: array, minItems: 2, maxItems: 2, items: {$ref: '#/components/schemas/CoordinatePair'}, description: PostGIS only}
+        isolation_mode: {enum: [DEPLOYMENT_STAMP, SHARED_RLS]}
+        cutoff_minutes: {type: integer, minimum: 1, maximum: 120}
+        geometry_mode: {enum: [network, euclidean, geodesic]}
+        interpolation_mode: {enum: [centroid, areal_polygon]}
+        bridge_open: {type: boolean}
+        pop_a: {type: integer, minimum: 0}
+        pop_b: {type: integer, minimum: 0}
+        pop_overlap: {type: integer, minimum: 0}
+        pop_union: {type: integer, minimum: 0}
+        pop_added_b: {type: integer, minimum: 0}
+        conservation_holds: {const: true}
+        population_scope: {const: known_cells_only}
+        confidential_cells_reached: {type: integer, minimum: 0}
+        road_access_buffer_m: {enum: [50, null]}
+        store_a: {$ref: '#/components/schemas/GridPosition', description: Demo only}
+        store_b: {$ref: '#/components/schemas/GridPosition', description: Demo only}
+        exact_pop_a: {type: number, minimum: 0}
+        exact_pop_b: {type: number, minimum: 0}
+        exact_pop_overlap: {type: number, minimum: 0}
+        exact_pop_union: {type: number, minimum: 0}
+        exact_pop_added_b: {type: number, minimum: 0}
+        confidential_cell_count: {type: integer, minimum: 0}
+        naive_sum: {type: integer, minimum: 0}
+        overcount_prevented: {type: integer, minimum: 0}
+        cells: {type: array, items: {$ref: '#/components/schemas/MeshContribution'}}
+    GridPosition:
+      type: object
+      required: [row, col]
+      additionalProperties: false
+      properties:
+        row: {type: integer}
+        col: {type: integer}
+    MeshContribution:
+      type: object
+      required: [mesh_code, row, col, population, is_confidential, suppression_symbol, weight_a, weight_b, added_pop, category]
+      additionalProperties: false
+      properties:
+        mesh_code: {type: string}
+        row: {type: integer}
+        col: {type: integer}
+        population: {type: [integer, 'null'], minimum: 0}
+        is_confidential: {type: boolean}
+        suppression_symbol: {enum: ['X', null]}
+        weight_a: {type: number, minimum: 0, maximum: 1}
+        weight_b: {type: number, minimum: 0, maximum: 1}
+        added_pop: {type: [integer, 'null'], minimum: 0}
+        category: {enum: [A_ONLY, B_ONLY, OVERLAP, OUTSIDE, CONFIDENTIAL]}
+        minutes_from_a: {type: [number, 'null'], minimum: 0}
+        minutes_from_b: {type: [number, 'null'], minimum: 0}
+      if:
+        properties: {is_confidential: {const: true}}
+      then:
+        properties:
+          population: {const: null}
+          added_pop: {const: null}
+          suppression_symbol: {const: X}
+          category: {const: CONFIDENTIAL}
+    Review:
+      type: object
+      required: [review_id, tenant_id, run_id, created_by, reviewer_id, decision, comment, audit_backend, ledger_receipt_id, reviewed_at]
+      additionalProperties: false
+      properties:
+        review_id: {type: string}
+        tenant_id: {type: string}
+        run_id: {type: string}
+        created_by: {type: string}
+        reviewer_id: {type: string}
+        decision: {enum: [approved, rejected]}
+        comment: {type: string}
+        audit_backend: {enum: [postgresql, demo_memory]}
+        ledger_receipt_id: {const: null}
+        reviewed_at: {type: string, format: date-time}
+        sod_verified: {const: true, description: PostGIS only}
     Error:
       type: object
       required: [error]
@@ -355,10 +724,11 @@ components:
         ready: {const: false, description: Included when the backend is not configured}
     PiiUnavailable:
       $ref: '#/components/schemas/Error'
-      properties: {error: {enum: [DATABASE_NOT_CONFIGURED, PII_UNAVAILABLE]}}
+      properties: {error: {enum: [DATABASE_NOT_CONFIGURED, DATABASE_UNAVAILABLE, PII_UNAVAILABLE]}}
     AuditAnchor:
       type: object
-      description: Audit record with additional review or PII audit fields; demo records omit Ledger status.
+      description: Ledger metadata; demo records omit Ledger status.
+      required: [ledger_receipt_id]
       properties:
         ledger_receipt_id:
           type: 'null'
@@ -369,7 +739,40 @@ components:
         ledger_transaction_id:
           type: [string, 'null']
           description: Ledger lookup ID, returned only after proof verification. Not the receipt itself.
+    ReviewAudit:
+      $ref: '#/components/schemas/AuditAnchor'
+      required: [review_id, tenant_id, run_id, created_by, reviewer_id, decision, comment, reviewed_at]
+      unevaluatedProperties: false
+      properties:
+        review_id: {type: string}
+        tenant_id: {type: string}
+        run_id: {type: string}
+        created_by: {type: string}
+        reviewer_id: {type: string}
+        decision: {enum: [approved, rejected]}
+        comment: {type: string}
+        reviewed_at: {type: string, format: date-time}
+        audit_backend: {const: demo_memory}
+    PiiAccessAudit:
+      $ref: '#/components/schemas/AuditAnchor'
+      required: [audit_id, tenant_id, parcel_pseudo_id, actor_id, actor_role, access_reason, accessed_at]
+      unevaluatedProperties: false
+      properties:
+        audit_id: {type: string}
+        tenant_id: {type: string}
+        parcel_pseudo_id: {type: string}
+        actor_id: {type: string}
+        actor_role: {type: string}
+        access_reason: {type: string}
+        accessed_at: {type: string, format: date-time}
   responses:
+    ResponseContractViolation:
+      description: The server could not serialize a conforming JSON success response
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: RESPONSE_CONTRACT_VIOLATION}}
     AuthenticationRequired:
       description: Missing or invalid bearer JWT
       content:
@@ -429,6 +832,13 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
             properties: {error: {enum: [DATABASE_NOT_CONFIGURED, DATABASE_UNAVAILABLE]}}
+    UpstreamUnavailable:
+      description: The BFF could not reach the API or read its response
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: UPSTREAM_UNAVAILABLE}}
   parameters:
     RunId: {name: run_id, in: path, required: true, schema: {type: string}}
     IdempotencyKey: {name: Idempotency-Key, in: header, schema: {type: string}}

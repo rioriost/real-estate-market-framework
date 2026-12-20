@@ -28,6 +28,11 @@ private def requiredProofs : List Name := [
 
 run_cmd do
   let env ← getEnv
+  for (name, constant) in env.constants.toList do
+    if name.getPrefix == `GisSpec then
+      if let .thmInfo _ := constant then
+        unless requiredProofs.contains name do
+          throwError "GisSpec theorem {name} is not included in the release proof audit"
   let mut report : List (String × Json) := []
   for proof in requiredProofs do
     match env.find? proof with

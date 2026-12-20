@@ -1,8 +1,80 @@
-FROM python:3.12-slim
+FROM python:3.12-alpine3.25 AS runtime-base
+
+RUN apk upgrade --no-cache \
+    && apk add --no-cache libpq proj
+
+FROM runtime-base AS native-build
+
+# Link to the distro libraries instead of distributing the wheels' private copies.
+RUN apk add --no-cache build-base libpq-dev pkgconf proj-dev \
+    && printf '%s\n' \
+        'psycopg-c==3.2.13 --hash=sha256:3f8d69a563f198198aaf3333e3830c68368a4e45cd60faeabca9949f958f6480' \
+        'pyproj==3.7.1 --hash=sha256:60d72facd7b6b79853f19744779abcd3f804c4e0d4fa8815469db20c9f640a47' \
+        > /tmp/native-sources.txt \
+    && PROJ_DIR=/usr PROJ_VERSION="$(pkg-config --modversion proj)" \
+        python3 -m pip wheel --no-cache-dir --no-deps --no-binary=psycopg-c,pyproj \
+        --require-hashes --wheel-dir /wheels -r /tmp/native-sources.txt
+
+FROM runtime-base AS rust-build
+
+RUN apk add --no-cache build-base cargo \
+    && printf '%s\n' 'rpds-py==2026.9.1 --hash=sha256:4793ef7f78268b124b73fa933440f01d258bbae01de9fa53e9080c9ab0425a12' > /tmp/rpds-source.txt \
+    && CARGO_BUILD_JOBS=2 RUSTFLAGS="-C target-feature=-crt-static" \
+        python3 -m pip wheel --no-cache-dir --no-deps --no-binary=rpds-py \
+        --config-settings=build-args=--locked --require-hashes --wheel-dir /wheels -r /tmp/rpds-source.txt
+
+FROM runtime-base
 
 WORKDIR /app
-COPY pyproject.toml requirements-lock.txt ./
-RUN pip install --no-cache-dir -r requirements-lock.txt
+COPY LICENSE pyproject.toml requirements-lock.txt ./
+ENV PSYCOPG_IMPL=c \
+    PROJ_DATA=/usr/share/proj \
+    PROJ_NETWORK=OFF
+RUN --mount=type=bind,from=native-build,source=/wheels,target=/wheels \
+    --mount=type=bind,from=rust-build,source=/wheels,target=/rust-wheels <<'SH'
+set -eu
+python3 - <<'PY'
+from pathlib import Path
+import tomllib
+
+project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+deps = [dep.replace("psycopg[binary]==", "psycopg==", 1) for dep in project["dependencies"]]
+Path("/tmp/runtime-requirements.txt").write_text("\n".join(deps) + "\n")
+PY
+python3 -m pip install --no-cache-dir --only-binary=:all: \
+    --constraint requirements-lock.txt --requirement /tmp/runtime-requirements.txt \
+    /wheels/psycopg_c-*.whl /wheels/pyproj-*.whl /rust-wheels/rpds_py-*.whl
+python3 -m pip check
+python3 - <<'PY'
+from importlib.metadata import distributions
+from importlib.util import find_spec
+from pathlib import Path
+import re
+
+from psycopg import pq
+import pyproj
+from rpds import HashTrieMap
+
+def normalized(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+pins = {normalized(name): version for name, version in
+        (line.split("==", 1) for line in Path("requirements-lock.txt").read_text().splitlines() if line)}
+pins["psycopg-c"] = pins["psycopg"]
+for dist in distributions():
+    name = normalized(dist.metadata["Name"])
+    assert name == "pip" or dist.version == pins.get(name), f"Unexpected runtime package: {name}=={dist.version}"
+
+assert pq.__impl__ == "c" and pq.__build_version__ == pq.version() and find_spec("psycopg_binary") is None
+assert pyproj.__proj_compiled_version__ == pyproj.proj_version_str
+assert pyproj.datadir.get_data_dir() == "/usr/share/proj" and not pyproj.network.is_network_enabled()
+pyproj.CRS.from_epsg(6677)
+assert HashTrieMap({"lock": True})["lock"]
+assert not Path("/usr/local/lib/python3.12/site-packages/rpds_py.libs").exists()
+PY
+python3 -m pip uninstall --yes pip
+rm -r /usr/local/lib/python3.12/ensurepip /tmp/runtime-requirements.txt
+SH
 
 COPY contracts ./contracts
 COPY fixtures ./fixtures
@@ -12,7 +84,10 @@ COPY jobs ./jobs
 COPY routing ./routing
 COPY migration ./migration
 
-RUN useradd --create-home --uid 10001 gisuser && chown -R gisuser:gisuser /app
+RUN python3 -B -c 'import api.server; import jobs.anchor_audit_ledger; import jobs.ingest_and_worker' \
+    && addgroup -g 10001 gisuser \
+    && adduser -D -u 10001 -G gisuser gisuser \
+    && chown -R gisuser:gisuser /app
 USER gisuser
 
 ENV PORT=8000

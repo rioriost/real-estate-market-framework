@@ -5,7 +5,6 @@ Security, Principal Authentication, Server-Side SoD, and Real AES-256-GCM PII Cr
 
 from __future__ import annotations
 
-import base64
 import json
 import threading
 import time
@@ -17,8 +16,8 @@ from unittest.mock import Mock
 
 import psycopg
 import pytest
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 import api.server as api_server
 from api.demo.fixtures_repo import (
@@ -27,6 +26,7 @@ from api.demo.fixtures_repo import (
     PiiShreddedError,
     load_reference_fixtures,
 )
+from api.engine import evaluate_valuation_case
 from api.repositories.postgis_repo import PiiErasurePendingError
 from api.security.pii_keys import KeyStoreUnavailable
 from api.security.principal import (
@@ -36,6 +36,7 @@ from api.security.principal import (
     validate_production_auth,
     verify_signed_jwt,
 )
+from tests.jwt_fixtures import sign_rs256_test_jwt
 
 
 def _http_call(
@@ -121,15 +122,10 @@ def test_production_requires_pinned_rs256_and_claim_scope(monkeypatch: pytest.Mo
     monkeypatch.setenv("GIS_JWT_RS256_PUBLIC_KEY", pem.decode("ascii"))
     validate_production_auth()
 
-    def encode(data: bytes) -> bytes:
-        return base64.urlsafe_b64encode(data).rstrip(b"=")
-
     def sign(**claims: Any) -> str:
         payload = {"iss": "https://issuer.example", "aud": ["gis-api"], "tid": "t1", "sub": "actor-1",
                    "roles": ["ANALYST"], "exp": int(time.time()) + 600, **claims}
-        message = b".".join((encode(b'{"alg":"RS256"}'), encode(json.dumps(payload).encode())))
-        signature = encode(key.sign(message, padding.PKCS1v15(), hashes.SHA256()))
-        return b".".join((message, signature)).decode("ascii")
+        return sign_rs256_test_jwt(key, payload)
 
     assert authenticate_principal(headers={"Authorization": f"Bearer {sign()}"}).actor_id == "actor-1"
     for substitutions in ({"iss": "wrong"}, {"aud": "wrong"}, {"nbf": int(time.time()) + 60}):
@@ -659,12 +655,16 @@ def test_postgis_export_http_failures_do_not_return_a_run(postgis_http: tuple[st
     denied = (403, {"error": "EXPORT_NOT_ENTITLED_OR_UNAPPROVED"})
     assert _http_call(url, "POST", path, bearer, {}) == denied
     repo.run_is_entitled.assert_not_called()
-    approved = {"run_id": "run-1", "status": "approved"}
+    approved = {**evaluate_valuation_case("tenant-mitsui-stamp"), "run_id": "run-1", "status": "approved"}
     repo.get_analysis_run.return_value = approved
     repo.run_is_entitled.return_value = False
     assert _http_call(url, "POST", path, bearer, {}) == denied
     repo.run_is_entitled.return_value = True
     assert _http_call(url, "POST", path, bearer, {}) == (200, {"format": "report", "run": approved})
+    repo.get_analysis_run.return_value = {**approved, "total_price_yen": float("nan")}
+    assert _http_call(url, "POST", path, bearer, {}) == (500, {"error": "RESPONSE_CONTRACT_VIOLATION"})
+    repo.get_analysis_run.return_value = {**approved, "total_price_yen": "invalid"}
+    assert _http_call(url, "POST", path, bearer, {}) == (500, {"error": "RESPONSE_CONTRACT_VIOLATION"})
 
 
 def test_postgis_pii_http_failures_do_not_return_cleartext(postgis_http: tuple[str, Mock]) -> None:

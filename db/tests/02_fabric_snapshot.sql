@@ -12,6 +12,14 @@ GRANT INSERT ON gis_core.fabric_sales_snapshot TO fabric_fixture_snapshot_owner;
 GRANT EXECUTE ON FUNCTION gis_core.preview_fabric_sales_snapshot(TEXT, TEXT) TO fabric_fixture_snapshot_owner;
 ALTER FUNCTION gis_core.materialize_fabric_sales_snapshot(TEXT, TEXT) OWNER TO fabric_fixture_snapshot_owner;
 
+SET LOCAL ROLE fabric_fixture_snapshot_owner;
+DO $$
+BEGIN
+    EXECUTE pg_get_functiondef('gis_core.materialize_fabric_sales_snapshot(text,text)'::regprocedure);
+END;
+$$;
+RESET ROLE;
+
 DO $$
 BEGIN
     IF has_function_privilege('gis_app_role', 'gis_core.materialize_fabric_sales_snapshot(text,text)', 'EXECUTE')
@@ -169,9 +177,11 @@ SET LOCAL app.current_tenant_id = 'tenant-urban-rls';
 DO $$
 BEGIN
     IF gis_core.materialize_fabric_sales_snapshot('fabric-fixture', '13101') <> 1
-       OR gis_core.materialize_fabric_sales_snapshot('fabric-fixture', '13102') <> 0
-       OR gis_core.current_tenant_id() <> 'tenant-urban-rls' THEN
+       OR gis_core.materialize_fabric_sales_snapshot('fabric-fixture', '13102') <> 0 THEN
         RAISE EXCEPTION 'FABRIC_MATERIALIZATION_OR_SCOPE_FAILED';
+    END IF;
+    IF gis_core.current_tenant_id() IS DISTINCT FROM 'tenant-urban-rls' THEN
+        RAISE EXCEPTION 'FABRIC_MATERIALIZATION_CHANGED_CALLER_TENANT';
     END IF;
     BEGIN
         PERFORM gis_core.materialize_fabric_sales_snapshot('fabric-fixture-next', '13102');
@@ -179,6 +189,9 @@ BEGIN
     EXCEPTION WHEN insufficient_privilege THEN
         IF SQLERRM <> 'FABRIC_SNAPSHOT_NOT_APPROVED' THEN RAISE; END IF;
     END;
+    IF gis_core.current_tenant_id() IS DISTINCT FROM 'tenant-urban-rls' THEN
+        RAISE EXCEPTION 'FABRIC_DENIAL_CHANGED_CALLER_TENANT';
+    END IF;
 END;
 $$;
 RESET ROLE;
@@ -232,12 +245,16 @@ EXCEPTION WHEN raise_exception THEN
 END;
 $$;
 
+RESET app.current_tenant_id;
 SET LOCAL ROLE gis_fabric_publisher_role;
 DO $$
 BEGIN
     IF gis_core.materialize_fabric_sales_snapshot('fabric-fixture', '13101') <> 1
        OR gis_core.materialize_fabric_sales_snapshot('fabric-fixture', '13102') <> 0 THEN
         RAISE EXCEPTION 'FABRIC_REPLAY_COUNT_CHANGED';
+    END IF;
+    IF gis_core.current_tenant_id() IS NOT NULL THEN
+        RAISE EXCEPTION 'FABRIC_REPLAY_SET_CALLER_TENANT';
     END IF;
 END;
 $$;

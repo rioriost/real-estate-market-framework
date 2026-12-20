@@ -118,8 +118,9 @@ class ParcelKeyStore:
         try:
             fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                if os.fstat(fd).st_mode & 0o077:
-                    raise KeyStoreUnavailable("PII key volume is not private")
+                info = os.fstat(fd)
+                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                    raise KeyStoreUnavailable("PII key volume must be owned by the process UID with mode 0700")
                 if self.volume_id is not None:
                     expected = self.volume_id.encode("ascii") + b"\n"
                     try:
@@ -143,7 +144,10 @@ class ParcelKeyStore:
     def _read_file(cls, directory_fd: int, name: str, limit: int = -1) -> bytes:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         with os.fdopen(fd, "rb") as file:
-            cls._check_file(os.fstat(fd))
+            info = os.fstat(fd)
+            cls._check_file(info)
+            if name == VOLUME_ID_FILE and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                raise KeyStoreUnavailable("PII key volume identity marker must be owned by the process UID with mode 0600")
             return file.read(limit)
 
     @staticmethod

@@ -206,6 +206,8 @@ def compute_catchment_grid(
     for r in range(rows):
         for c in range(cols):
             raw_pop = int(grid[r][c])
+            if raw_pop < 0:
+                raise ValueError("INVALID_CATCHMENT_POPULATION")
             is_conf = (r, c) in conf_set
             if is_conf:
                 confidential_count += 1
@@ -300,6 +302,8 @@ def compute_catchment_grid(
         pop_union = pop_a + pop_added_b
         pop_overlap = pop_a + pop_b - pop_union
 
+    if pop_added_b > pop_b:
+        raise RuntimeError("CATCHMENT_ADDED_POPULATION_EXCEEDS_CANDIDATE")
     naive_sum = pop_a + pop_b
     overcount_prevented = naive_sum - pop_union
 

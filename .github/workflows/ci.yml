@@ -3,6 +3,7 @@ name: GIS model, runtime, and release evidence
 on:
   push:
     branches: [main]
+    tags: ['**']
   pull_request:
 
 permissions:
@@ -112,16 +113,23 @@ jobs:
               conn.execute(\"CREATE ROLE gis_ci_ledger LOGIN PASSWORD 'gis_ci_fixture_only' IN ROLE gis_ledger_worker_role\")
           "
       - name: Install checked TLC release
+        # The release runner still blocks without TLC and reports the other gates.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl --fail --silent --show-error --location \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
-            --output "$RUNNER_TEMP/tla2tools.jar"
-          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $RUNNER_TEMP/tla2tools.jar" | sha256sum --check
-          echo "TLA_TOOLS_JAR=$RUNNER_TEMP/tla2tools.jar" >> "$GITHUB_ENV"
-      - name: Run release gates and emit SHA-scoped evidence
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          if ! curl --fail --silent --show-error --location --connect-timeout 8 --max-time 25 \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar --output "$jar"; then
+            timeout 30s gh release download v1.8.0 --repo tlaplus/tlaplus \
+              --pattern tla2tools.jar --output "$jar" --clobber
+          fi
+          printf '%s  %s\n' b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7 "$jar" | sha256sum --check
+          printf 'TLA_TOOLS_JAR=%s\n' "$jar" >> "$GITHUB_ENV"
+      - name: Run strict release gates and emit SHA-scoped evidence
         run: |
           az bicep install
-          python3 tests/security/run_quality_gates.py --output "$RUNNER_TEMP/release-evidence.json"
+          python3 tests/security/run_quality_gates.py --require-complete-formal-coverage --output "$RUNNER_TEMP/release-evidence.json"
       - name: Upload evidence for this commit
         if: always()
         uses: actions/upload-artifact@v4
